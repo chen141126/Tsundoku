@@ -1,5 +1,5 @@
 // 吋讀 Tsundoku service worker：讓網站可以安裝到手機，並在離線時打開
-const CACHE = 'tsundoku-shell-0.7.1';
+const CACHE = 'tsundoku-shell-0.7.2';
 const SHARE = 'tsundoku-share';
 const RUNTIME = 'tsundoku-runtime';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './logo-mark.png', './favicon-64.png', './apple-touch-icon.png', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
@@ -134,4 +134,14 @@ self.addEventListener('fetch', e => {
       return res;
     }));
   }
+});
+
+// 點通知：回到吋讀（已經開著就切過去）
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of wins) if (c.url.startsWith(self.registration.scope) && 'focus' in c) return c.focus();
+    if (self.clients.openWindow) return self.clients.openWindow(self.registration.scope);
+  })());
 });
