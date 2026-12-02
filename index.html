@@ -632,7 +632,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.6.5';
+const VERSION = '0.6.6';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -2491,7 +2491,7 @@ class LocalBackend extends LibraryBase {
 /* ---------- 資料來源：Firebase ---------- */
 // 書庫放在管理者的 users/{管理者 uid} 底下；家人用自己的 Google 帳號登入，靠 members 名單決定權限
 class FirebaseBackend extends LibraryBase {
-  constructor(cfg) { super(); this.kind = 'firebase'; this.cfg = cfg; this.ldefs = {}; this.loff = {}; this.sync = {}; this.stopped = false; this.user = null; this.lib = ''; this.cIn = {}; this.cInv = {}; }
+  constructor(cfg) { super(); this.kind = 'firebase'; this.cfg = cfg; this.ldefs = {}; this.loff = {}; this.sync = {}; this.stopped = false; this.inflight = new Set(); this.writeErrs = []; this.user = null; this.lib = ''; this.cIn = {}; this.cInv = {}; }
   async init() {
     const base = `https://www.gstatic.com/firebasejs/${FB_VERSION}/`;
     const [appM, authM, fsM] = await Promise.all([import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
@@ -2575,6 +2575,9 @@ class FirebaseBackend extends LibraryBase {
       const st = snap.metadata && snap.metadata.fromCache ? 'cache' : 'ok';
       if (st === 'cache' && s.state === 'ok') s.since = Date.now();   // 本來同步好的又斷線：從現在開始算
       s.state = st; s.code = '';
+      // 這台有修改還沒被伺服器收下（離線、額度用完、被卡住）
+      const pend = !!(snap.metadata && snap.metadata.hasPendingWrites);
+      if (pend && !s.pendingSince) s.pendingSince = Date.now(); else if (!pend) s.pendingSince = 0;
       if (s.state === 'ok') { s.server = nowISO(); s.tries = 0; }
       // 只有「已同步」這個狀態變了（資料沒變）就不用重畫
       const changed = !seen || !q || snap.docChanges().length > 0;
@@ -2714,7 +2717,24 @@ class FirebaseBackend extends LibraryBase {
       });
     }
   }
-  _w(p) { p.catch(e => this.onWriteError && this.onWriteError(e)); }
+  _w(p) { this._track(p); p.catch(e => this.onWriteError && this.onWriteError(e)); }
+  // 記下還沒被伺服器收下的寫入，和最近的寫入錯誤（同步狀態看得到）
+  _track(p) {
+    const t = { at: Date.now() }; this.inflight.add(t);
+    p.then(() => {}, e => { this.writeErrs = [{ code: (e && e.code) || String((e && e.message) || e), at: nowISO() }, ...this.writeErrs].slice(0, 5); })
+      .then(() => { this.inflight.delete(t); this._syncTick(); });
+    return p;
+  }
+  // 最久的一筆還沒上傳的修改等了幾毫秒（0 = 沒有）
+  pendingAge() {
+    const now = Date.now(), ts = [...[...this.inflight].map(t => t.at), ...Object.values(this.sync).map(s => s.pendingSince).filter(Boolean)];
+    return ts.length ? now - Math.min(...ts) : 0;
+  }
+  // 跟伺服器比對：伺服器上共用的書有幾本（計數查詢，1000 本只算 1 次讀取）
+  async serverBookCount() {
+    const F = this.F, ref = this.minor ? F.query(this.dcol('books'), F.where('adult', '==', false)) : this.dcol('books');
+    return (await F.getCountFromServer(ref)).data().count;
+  }
   _setShared(col, id, obj) { this._w(this.F.setDoc(this.dref(col, id), obj)); }
   _delShared(col, id) { this._w(this.F.deleteDoc(this.dref(col, id))); }
   _setMeta(patch) { this._w(this.F.setDoc(this.dref('meta', 'settings'), patch, { merge: true })); }
@@ -2742,7 +2762,7 @@ class FirebaseBackend extends LibraryBase {
         else if (k === 'delCircleBin') b.delete(this.dref('circleBin', a));
         else if (k === 'move') b.set(this.dref('moves', a), clone(x));   // 搬家記號：規則靠它確認書是搬到小圈圈，不是被刪掉
       });
-      commits.push(b.commit());
+      commits.push(this._track(b.commit()));
     }
     // 離線時寫入會先存在本機，連線後才送出，所以最多等 8 秒
     await Promise.race([Promise.all(commits), sleep(8000)]);
@@ -2958,10 +2978,14 @@ function syncIssues() {
   const all = Object.values(b.sync), now = Date.now();
   return { all, err: all.filter(s => s.state === 'err'), stale: all.filter(s => (s.state === 'cache' || s.state === 'wait') && now - s.since > 20000) };
 }
+// 修改送出超過 1 分鐘還沒被伺服器收下
+function pendingStuck() { const b = B(); return !!(b && b.kind === 'firebase' && b.pendingAge && navigator.onLine !== false && b.pendingAge() > 60e3); }
+const minsText = ms => ms < 60e3 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60e3)} 分鐘`;
 function syncSummaryText() {
   if (navigator.onLine === false) return '離線中，顯示的是這台裝置上次同步的資料';
   const { all, err, stale } = syncIssues();
   if (err.length) return `${err.length} 項同步失敗`;
+  if (pendingStuck()) return '有修改還沒傳到資料庫';
   if (stale.length) return '還沒連上資料庫';
   if (all.some(s => s.state !== 'ok')) return '同步中…';
   return '全部已同步';
@@ -2975,6 +2999,7 @@ function syncNoteHTML() {
     const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
     h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  if (pendingStuck()) h += `<div class="banner warn"><p>你的修改還沒傳到資料庫（等了 ${minsText(B().pendingAge())}），其他人看不到。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   return h;
 }
 // 只換提示那一塊，不整頁重畫
@@ -3005,8 +3030,27 @@ function syncRowsHTML() {
     return `<div class="row"><span class="tx"><b>${esc(s.label)}</b><span${s.state === 'err' ? ' style="color:var(--danger)"' : ''}>${esc(sub)}</span></span><span class="status${s.state === 'ok' ? '' : s.state === 'err' ? ' bad' : ' demo'}">${SYNC_STATE[s.state]}</span></div>`;
   }).join('');
 }
+// 伺服器上共用的書有幾本（計數查詢，很省額度）
+async function checkServerCount() {
+  const b = B();
+  try { app.serverCount = { n: await b.serverBookCount(), at: nowISO() }; }
+  catch (e) { app.serverCount = { err: (e && e.code) || String((e && e.message) || e), at: nowISO() }; }
+}
+function latestShared() { let x = null; for (const b of Object.values(B().raw.books || {})) if (!x || String(b.updatedAt || '') > String(x.updatedAt || '')) x = b; return x; }
+function syncCmpHTML() {
+  const b = B(), local = Object.keys(b.raw.books || {}).length, sc = app.serverCount, age = b.pendingAge ? b.pendingAge() : 0;
+  let v = '<span class="small muted">正在問伺服器…</span>';
+  if (sc && sc.err) v = `<span class="small" style="color:var(--danger)">問不到伺服器：${esc(syncCodeText(sc.err))}（${esc(sc.err)}）</span>`;
+  else if (sc) v = sc.n === local ? '<span class="status">一樣</span>'
+    : local > sc.n ? `<span class="small" style="color:var(--danger)">這台多 ${local - sc.n} 本：有修改沒傳上去</span>` : `<span class="small" style="color:var(--danger)">這台少 ${sc.n - local} 本：還沒收到別人的修改</span>`;
+  const errs = b.writeErrs || [];
+  return `<div class="row" style="padding:0"><span class="tx"><b>共用的書（含回收桶）</b><span>這台 ${nfmt(local)} 本・伺服器 ${sc && !sc.err ? nfmt(sc.n) + ' 本' : '—'}</span></span>${v}</div>
+    <p class="small" style="margin:8px 0 0;${age > 60e3 ? 'color:var(--danger)' : ''}">${age ? `還有修改沒被伺服器收下，最久的等了 ${minsText(age)}` : '修改都已經傳到伺服器了'}</p>
+    ${errs.length ? `<p class="small" style="margin:4px 0 0;color:var(--danger)">最近的寫入錯誤：${esc(errs.map(e => `${syncCodeText(e.code)}（${e.code}）${hhmmss(e.at)}`).join('、'))}</p>` : ''}`;
+}
 async function syncReport() {
   const b = B(), { all } = syncIssues();
+  if (!app.serverCount) await checkServerCount();
   let sw = '沒有';
   try { const keys = await caches.keys(); sw = keys.filter(k => k.startsWith('tsundoku-shell-')).join(', ') || '沒有'; } catch (e) {}
   const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone ? '是' : '否';
@@ -3014,9 +3058,11 @@ async function syncReport() {
     `吋讀同步狀態 ${new Date().toLocaleString('zh-TW', { hour12: false })}`,
     `版本 ${VERSION}（網路上最新：${app.remoteVersion || '還沒檢查'}）・SW 快取 ${sw}`,
     `帳號 ${b.me.email}・${ROLE_LABEL[b.role] || b.role || '沒有權限'}・初心者 ${b.minor ? '是' : '否'}${b.minor !== b.queryMinor ? `（查詢用的是 ${b.queryMinor ? '是' : '否'}）` : ''}`,
-    `書庫 ${String(b.lib).slice(0, 8)}…・我 ${String(b.me.uid).slice(0, 8)}…・${b.lib === b.me.uid ? '自己的書庫' : '加入別人的書庫'}`,
+    `專案 ${b.cfg.projectId}・書庫 ${b.lib}・我 ${b.me.uid}・${b.lib === b.me.uid ? '自己的書庫' : '加入別人的書庫'}`,
     `網路 ${navigator.onLine === false ? '離線' : '在線'}・裝到主畫面 ${standalone}・${navigator.userAgent}`,
-    `書 ${nfmt(Object.keys(b.raw.books || {}).length)} 本（共用）・小圈圈 ${b.myCircles().length} 個・邀請 ${b.myInvites().length} 個`,
+    `共用的書：這台 ${Object.keys(b.raw.books || {}).length} 本・伺服器 ${app.serverCount ? (app.serverCount.err ? '問不到 ' + app.serverCount.err : app.serverCount.n + ' 本') : '還沒問'}・小圈圈 ${b.myCircles().length} 個・邀請 ${b.myInvites().length} 個`,
+    `最近改的共用書：${(() => { const x = latestShared(); return x ? `《${x.title || '書名待補'}》${x.updatedAt || ''}` : '沒有'; })()}`,
+    `還沒傳上去的修改：${b.pendingAge() ? '有，最久等了 ' + minsText(b.pendingAge()) : '沒有'}・最近的寫入錯誤：${(b.writeErrs || []).map(e => e.code + ' ' + hhmmss(e.at)).join('、') || '沒有'}`,
     '—',
     ...all.map(s => `${s.label}：${SYNC_STATE[s.state]}${s.state === 'err' ? ` ${s.code}・試了 ${s.tries} 次` : ''}・${s.n} 筆・上次同步 ${s.server ? hhmmss(s.server) : '從來沒有'}`)
   ];
@@ -3024,7 +3070,8 @@ async function syncReport() {
 }
 function syncDialog() {
   const b = B();
-  const body = `<p class="hint" style="margin:0 0 10px">每一項資料都會即時跟資料庫同步。「只有快取」代表還沒跟伺服器確認過，畫面上可能是舊的。</p>
+  const body = `<div class="card" id="sync-cmp" style="margin-bottom:10px">${syncCmpHTML()}</div>
+    <p class="hint" style="margin:0 0 10px">每一項資料都會即時跟資料庫同步。「只有快取」代表還沒跟伺服器確認過，畫面上可能是舊的。</p>
     <div class="list picklist" id="sync-rows">${syncRowsHTML()}</div>
     <p class="hint" id="sync-hint" style="margin:10px 2px 0"></p>
     <div class="grid2" style="margin-top:10px"><button type="button" class="btn" data-sync="retry">重新同步</button><button type="button" class="btn" data-sync="copy">複製給 Claude</button></div>
@@ -3040,16 +3087,18 @@ function syncDialog() {
         const h = el.querySelector('#sync-hint'); h.textContent = t; h.hidden = !t;
       };
       hint();
+      const cmp = () => { const c = el.querySelector('#sync-cmp'), html = syncCmpHTML(); if (c.dataset.h !== html) { c.innerHTML = html; c.dataset.h = html; } };
+      checkServerCount().then(() => { if (el.isConnected) cmp(); });
       const tick = setInterval(() => {
         if (!el.isConnected) { clearInterval(tick); return; }
         const rows = el.querySelector('#sync-rows'), html = syncRowsHTML();
         if (rows.dataset.h !== html) { rows.innerHTML = html; rows.dataset.h = html; }
-        hint();
+        hint(); cmp();
       }, 1000);
       el.addEventListener('click', async ev => {
         const btn = ev.target.closest('[data-sync]'); if (!btn) return;
         const k = btn.dataset.sync;
-        if (k === 'retry') { b.resync(); checkUpdate(true); toast('重新連線中…'); }
+        if (k === 'retry') { b.resync(); checkUpdate(true); toast('重新連線中…'); app.serverCount = null; setTimeout(() => checkServerCount().then(() => { if (el.isConnected) cmp(); }), 1500); }
         if (k === 'copy') { const t = await syncReport(); navigator.clipboard.writeText(t).then(() => toast('已複製，貼給 Claude 就可以')).catch(() => infoBox('複製這段文字', `<textarea class="mono" readonly style="width:100%;min-height:220px;font-size:12px">${esc(t)}</textarea>`)); }
         if (k === 'clear') {
           if (!(await confirmBox('清掉暫存資料？', '這台裝置上暫存的書庫資料會清掉，再從資料庫重新下載一次（書很多的話會花一點時間和流量）。資料庫裡的資料不會受影響。', '清掉重新下載'))) return;
@@ -6848,7 +6897,7 @@ function bootMode() {
   if (app.inFrame) return startDemo(true);
   app.screen = 'setup'; render();
 }
-if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') window.tsundoku = { app, B };   // 測試用
+if (location.hostname === 'localhost' || location.hostname === '127.0.0.1') window.tsundoku = { app, B, syncNoteHTML, pendingStuck, syncIssues };   // 測試用
 
 /* ---------- 事件 ---------- */
 document.addEventListener('click', async e => {
