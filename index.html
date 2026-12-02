@@ -178,6 +178,8 @@ button.row:hover{background:var(--bg)}
 .ownerlog{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;font-size:14px}
 .orrow{gap:8px}
 .ownerreq{border:1.5px solid var(--orange)}
+.cmembers button.chip{border:0;font-family:inherit;cursor:pointer}
+.cmembers .chip.warn{background:#fde7d9;color:var(--danger)}
 .owner{display:inline-flex;align-items:center;gap:2px;height:38px;padding:0 4px 0 14px;border-radius:999px;background:var(--peach);font-size:15px;font-weight:700}
 .owner button{width:30px;height:30px;border-radius:50%;border:0;background:transparent;color:var(--wood);font-size:16px}
 .owner button:hover{background:rgba(255,255,255,.6);color:var(--ink)}
@@ -640,7 +642,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -675,7 +677,9 @@ const LS = {
 };
 
 /* ---------- 資料規格 v1 ---------- */
-const OWNER_GRACE_MS = 7 * 864e5;   // 登記的人 7 天內可以自己改所有者
+const OWNER_GRACE_MS = 7 * 864e5;
+const RETURN_DAYS = 30;   // 被請出小圈圈的人，自己的書 30 天沒處理就回到家裡的書
+const stripRet = p => { const o = { ...p }; delete o.to; delete o.by; delete o.expiresAt; return o; };   // 登記的人 7 天內可以自己改所有者
 function defaultMeta() { return { owners: ['爸爸', '我'], publishers: [], languages: [], binOnVerify: true, binDays: 30, lastBackupAt: null }; }
 function newRoom(name, order) { return { id: newId(), name, order, createdAt: nowISO() }; }
 function newCabinet(roomId, code) {
@@ -2050,6 +2054,8 @@ class LibraryBase {
     this.cbooks = {};       // 我在裡面的小圈圈的書 { 圈: { 書 } }
     this.ctombs = {};       // 管理者：小圈圈回收桶紀錄（有圈名、沒有書名）
     this.directory = {};    // 家人名冊 { uid: 稱呼 }，拉小圈圈用
+    this.dirRemoved = {};   // 被移出家人名單的人 { uid: true }
+    this.returns = {};      // 要還給我的書、通知 { id: … }
     this.dissolved = {};    // 管理者：解散的小圈圈 { 圈: { name, dissolvedAt, count } }
     this.trash = {}; this.privTrash = {}; this.meta = defaultMeta(); this.listeners = new Set();
     this.role = 'admin'; this.minor = false; this.me = { uid: '', email: '', name: '' }; this.members = {};
@@ -2077,6 +2083,7 @@ class LibraryBase {
   myOwnerNames() { return (this.meta.owners || []).filter(n => this.ownerUid(n) === this.me.uid); }
   isMyBook(b) { return !!b && this.ownerUid(b.owner) === this.me.uid; }
   isFamilyUid(uid) { return !!uid && (uid === this.lib || uid in (this.directory || {})); }
+  _unbindUid(uid) { const links = { ...this.ownerMap() }; let n = 0; for (const [k, u] of Object.entries(links)) if (u === uid) { delete links[k]; n++; } if (n) this.setOwnerLinks(links); return n; }
   // 只有管理者能綁定、改綁、解除
   setOwnerLinks(map) {
     if (!this.isAdmin) return this._denied();
@@ -2402,11 +2409,155 @@ class LibraryBase {
   leaveCircle(cid) {
     const c = this.circles[cid]; if (!c || !this.inCircle(cid)) return;
     const rest = (c.members || []).filter(u => u !== this.me.uid);
-    // 最後一個人退出：小圈圈標成解散（不直接刪），裡面剩下的書（例如初心者看不到的）交給管理者處理
-    this._run([['circle', cid, rest.length ? { ...c, members: rest, updatedAt: nowISO() } : { ...c, members: [], pending: [], dissolvedAt: nowISO(), updatedAt: nowISO() }]]);
+    const next = rest.length ? { ...c, members: rest, updatedAt: nowISO() } : { ...c, members: [], pending: [], dissolvedAt: nowISO(), updatedAt: nowISO() };
+    if (rest.length && this.circleManager(c) === this.me.uid) next.manager = rest.find(u => !this.isRemovedUid(u)) || rest[0];   // 管理者退出：交給最早加入的人
+    // 最後一個人退出：小圈圈標成解散（不直接刪），裡面剩下的書交給書庫管理者處理
+    this._run([['circle', cid, next]]);
     delete this.circles[cid]; delete this.cbooks[cid]; this._afterCircles(); this.rebuild(); this._emit();
   }
+  /* --- 小圈圈管理者（0.7.1）：建立的人，可以轉讓；管理者退出時交給最早加入的人；被移出家人名單的人不算 --- */
+  isRemovedUid(uid) { return !!(this.dirRemoved || {})[uid]; }
+  circleManager(c) {
+    if (!c) return null;
+    const mem = (c.members || []).filter(u => !this.isRemovedUid(u));
+    for (const u of [c.manager, c.createdBy]) if (u && mem.includes(u)) return u;
+    return mem[0] || null;
+  }
+  isCircleManager(cid) { return !!this.circles[cid] && this.circleManager(this.circles[cid]) === this.me.uid; }
+  transferCircle(cid, uid) {
+    const c = this.circles[cid];
+    if (!c || !this.isCircleManager(cid) || !(c.members || []).includes(uid)) return this._denied();
+    this._setCircle({ ...c, manager: uid });
+  }
+  // 圈裡某個人自己的書（所有者綁定到他）
+  circleBooksOf(cid, uid) { return Object.values(this.cbooks[cid] || {}).filter(b => !b.deletedAt && this.ownerUid(b.owner) === uid); }
+  // 被移出家人名單、還在圈裡的人
+  removedInCircle(cid) { const c = this.circles[cid]; return c ? (c.members || []).filter(u => u !== this.me.uid && this.isRemovedUid(u)) : []; }
+  // 一本書從小圈圈搬去「等他領回」（照片一起）；30 天沒領就回到家裡的書
+  async _toReturn(cid, bk, to, why, name) {
+    const at = nowISO(), exp = Date.now() + RETURN_DAYS * 864e5;
+    const photos = await this._photosAt(bk.id, 'c:' + cid).catch(() => []);
+    const book = { ...bk }; delete book.circle;
+    const ops = [['ret', bk.id, { id: bk.id, kind: 'book', why, to, by: this.me.uid, cid, circleName: name || '', book, at, expiresAt: exp, photoIds: photos.map(p => p.id) }]];
+    photos.forEach(p => ops.push(['retPhoto', p.id, { ...p, to, by: this.me.uid, expiresAt: exp }]));
+    ops.push(['delCircleBook', cid, bk.id]); photos.forEach(p => ops.push(['delCirclePhoto', cid, p.id]));
+    if (this.cbooks[cid]) delete this.cbooks[cid][bk.id];
+    await this._batch(ops);
+  }
+  // 一本書從小圈圈回到家裡的書（照片一起）
+  async _circleToShared(cid, bk) {
+    const photos = await this._photosAt(bk.id, 'c:' + cid).catch(() => []);
+    const d = { ...bk, updatedAt: nowISO() }; delete d.circle; delete d.circleBy;
+    this.raw.books[bk.id] = d; if (this.cbooks[cid]) delete this.cbooks[cid][bk.id];
+    await this._batch([['shared', 'books', bk.id, d], ...photos.map(p => ['photo', p.id, p]), ['delCircleBook', cid, bk.id], ...photos.map(p => ['delCirclePhoto', cid, p.id])]);
+  }
+  _notice(cid, name, to, why, count) {
+    const id = `n__${cid}__${to}`;
+    return ['ret', id, { id, kind: 'notice', why, to, by: this.me.uid, cid, circleName: name || '', count, at: nowISO(), expiresAt: Date.now() + RETURN_DAYS * 864e5 }];
+  }
+  // 小圈圈的管理者請人離開：他自己的書立刻離開小圈圈，等他下次打開吋讀決定放哪；其他的書留在圈裡
+  async kickFromCircle(cid, uid) {
+    const c = this.circles[cid];
+    if (!c || !this.isCircleManager(cid) || uid === this.me.uid || !(c.members || []).includes(uid)) return this._denied();
+    const books = this.circleBooksOf(cid, uid);
+    for (const bk of books) await this._toReturn(cid, bk, uid, 'kick', c.name);
+    const rest = { ...c, members: c.members.filter(u => u !== uid), pending: (c.pending || []).filter(u => u !== uid), updatedAt: nowISO() };
+    this.circles[cid] = rest;
+    await this._batch([this._notice(cid, c.name, uid, 'kick', books.length), ['circle', cid, rest]]);
+    this._afterCircles(); this.rebuild(); this._emit();
+    return books.length;
+  }
+  // 被移出家人名單的人：管理者處理完他的書，把他移出小圈圈
+  async dropFromCircle(cid, uid) {
+    const c = this.circles[cid]; if (!c || !this.isCircleManager(cid)) return this._denied();
+    const rest = { ...c, members: (c.members || []).filter(u => u !== uid), pending: (c.pending || []).filter(u => u !== uid), updatedAt: nowISO() };
+    this.circles[cid] = rest; await this._batch([['circle', cid, rest]]); this.rebuild(); this._emit();
+  }
+  // 最後一個人退出前（自己的書已經處理）：別人的書還給他們，家裡的書回到家裡的書（不能新增書的話，交給管理者）
+  async settleLastLeave(cid) {
+    const c = this.circles[cid]; if (!c) return { back: 0, home: 0 };
+    const owners = {}; let home = 0;
+    for (const bk of Object.values(this.cbooks[cid] || {})) {
+      if (bk.deletedAt) continue;
+      const u = this.ownerUid(bk.owner);
+      if (u === this.me.uid) continue;
+      if (u && this.isFamilyUid(u) && !this.isRemovedUid(u)) { await this._toReturn(cid, bk, u, 'dissolve', c.name); owners[u] = (owners[u] || 0) + 1; }
+      else if (this.canEdit) { await this._circleToShared(cid, bk); home++; }
+    }
+    const ops = Object.entries(owners).map(([u, n]) => this._notice(cid, c.name, u, 'dissolve', n));
+    if (ops.length) await this._batch(ops);
+    this.rebuild(); this._emit();
+    return { back: Object.values(owners).reduce((a, n) => a + n, 0), home };
+  }
+  // 書庫管理者：解散的小圈圈裡還有書（例如最後一個人不能新增書）→ 別人的書還給他，家裡的書回到家裡的書
+  async settleDissolved(cid, name, books) {
+    if (!this.isAdmin) return;
+    const owners = {};
+    for (const bk of books) {
+      const u = this.ownerUid(bk.owner);
+      if (u && u !== this.me.uid && this.isFamilyUid(u) && !this.isRemovedUid(u)) { await this._toReturn(cid, bk, u, 'dissolve', name); owners[u] = (owners[u] || 0) + 1; }
+      else await this._circleToShared(cid, bk);
+    }
+    const ops = Object.entries(owners).map(([u, n]) => this._notice(cid, name, u, 'dissolve', n));
+    if (ops.length) await this._batch(ops);
+    this.rebuild(); this._emit();
+  }
+  // 還給我的書、通知
+  myReturns() { return Object.values(this.returns || {}).filter(r => r.to === this.me.uid); }
+  // 自己的書放哪：pub 公開／me 鎖隱私／bin 丟掉
+  async claimReturns(ids, act) {
+    let n = 0;
+    for (const id of ids) {
+      const r = (this.returns || {})[id]; if (!r || r.kind !== 'book' || r.to !== this.me.uid) continue;
+      if (act === 'pub' && !this.canEdit) continue;
+      const photos = (await this._retPhotos(r.photoIds || [])).filter(Boolean).map(stripRet);
+      const now = nowISO(), ops = [];
+      if (act === 'pub') {
+        const d = { ...omitPersonal(r.book), id, updatedAt: now }; delete d.deletedAt; delete d.circleBy;
+        this.raw.books[id] = d; ops.push(['shared', 'books', id, d]); photos.forEach(p => ops.push(['photo', p.id, p]));
+      } else {
+        const d = { ...r.book, ...pickPersonal(this.mine.reading[id]), id, updatedAt: now }; delete d.deletedAt; delete d.circleBy;
+        this.mine.private[id] = d; ops.push(['mine', 'private', id, d]); photos.forEach(p => ops.push(['mine', 'privatePhotos', p.id, p]));
+        if (this.mine.reading[id]) { delete this.mine.reading[id]; ops.push(['delMine', 'reading', id]); }
+      }
+      (r.photoIds || []).forEach(pid => ops.push(['delRetPhoto', pid])); ops.push(['delRet', id]);
+      delete this.returns[id];
+      await this._batch(ops);
+      if (act === 'bin') this.binBook(id, 'circle:' + (r.circleName || ''));
+      n++;
+    }
+    this.rebuild(); this._emit();
+    return n;
+  }
+  dismissNotice(id) { if (this.returns) delete this.returns[id]; this._run([['delRet', id]]); this.rebuild(); this._emit(); }
+  // 30 天沒人領的書回到家裡的書（送出的人或書庫管理者做）；過期的通知刪掉
+  async settleExpiredReturns() {
+    let n = 0;
+    for (const r of await this._expiredReturns()) {
+      if (r.kind !== 'book') { await this._batch([['delRet', r.id]]); continue; }
+      if (!this.canEdit) continue;
+      const photos = (await this._retPhotos(r.photoIds || [])).filter(Boolean).map(stripRet);
+      const d = { ...omitPersonal(r.book), id: r.id, updatedAt: nowISO() }; delete d.deletedAt; delete d.circleBy;
+      this.raw.books[r.id] = d;
+      await this._batch([['shared', 'books', r.id, d], ...photos.map(p => ['photo', p.id, p]), ...(r.photoIds || []).map(pid => ['delRetPhoto', pid]), ['delRet', r.id]]);
+      n++;
+    }
+    if (n) { this.rebuild(); this._emit(); }
+    return n;
+  }
+  // 打開吋讀之後做一次：被移出家人的人沒有書就直接移出小圈圈、取消他的邀請；過期的書回到家裡的書；解散的圈（示範版）
+  async housekeeping() {
+    for (const c of this.myCircles()) {
+      const pend = (c.pending || []).filter(u => this.isRemovedUid(u));
+      if (pend.length) this._setCircle({ ...this.circles[c.id], pending: (c.pending || []).filter(u => !pend.includes(u)) });
+      if (!this.isCircleManager(c.id)) continue;
+      for (const u of this.removedInCircle(c.id)) if (!this.circleBooksOf(c.id, u).length) await this.dropFromCircle(c.id, u);
+    }
+    await this.settleExpiredReturns().catch(() => {});
+  }
   _afterCircles() {}
+  // 解散的小圈圈真的空了（書都搬走了）才清掉
+  async purgeCircleIfEmpty(cid) { const left = await this._circleLeftovers(cid); if (left.books.length) return false; await this.purgeCircle(cid); return true; }
   // 管理者：解散的小圈圈裡剩下的書全部永久刪除
   async purgeCircle(cid) {
     if (!this.isAdmin) return this._denied();
@@ -2475,7 +2626,7 @@ function parseInvite(s) {
 // 示範模式可以切換身分，看看家人登入後看到的畫面
 const DEMO_USERS = { admin: { uid: 'demo-me', email: 'me@demo', name: '我' }, editor: { uid: 'demo-editor', email: 'editor@demo', name: '家人（可修改）' }, viewer: { uid: 'demo-viewer', email: 'viewer@demo', name: '家人（只能檢視）' } };
 class LocalBackend extends LibraryBase {
-  constructor() { super(); this.kind = 'demo'; this.photos = {}; this.people = {}; this.lib = 'demo-me'; this.allCircles = {}; this.allCbooks = {}; this.allCphotos = {}; this.allCtombs = {}; }
+  constructor() { super(); this.kind = 'demo'; this.photos = {}; this.people = {}; this.lib = 'demo-me'; this.allCircles = {}; this.allCbooks = {}; this.allCphotos = {}; this.allCtombs = {}; this.allReturns = {}; this.allRetPhotos = {}; }
   async init() {
     const saved = LS.get('tsundoku-demo-data');
     this._load(saved && saved.schemaVersion === SCHEMA_VERSION ? saved : demoSeed());
@@ -2496,6 +2647,8 @@ class LocalBackend extends LibraryBase {
   }
   rebuild() {
     this.directory = {}; Object.values(DEMO_USERS).forEach(u => { const m = this.members[u.email]; this.directory[u.uid] = (m && m.name) || u.name; });
+    this.dirRemoved = {}; ['editor', 'viewer'].forEach(r => { const u = DEMO_USERS[r]; if (!this.members[u.email]) this.dirRemoved[u.uid] = true; });
+    this.returns = {}; for (const [k, r] of Object.entries(this.allReturns || {})) if (r.to === this.me.uid) this.returns[k] = r;
     this.circles = {}; this.cbooks = {};
     for (const [cid, c] of Object.entries(this.allCircles)) {
       if ((c.members || []).includes(this.me.uid) || (c.pending || []).includes(this.me.uid)) this.circles[cid] = c;
@@ -2507,7 +2660,7 @@ class LocalBackend extends LibraryBase {
       for (const [k, t] of Object.entries(this.allCtombs)) this.ctombs[k] = t;
     }
     this.dissolved = {};
-    if (this.isAdmin) for (const [cid, c] of Object.entries(this.allCircles)) { const n = Object.keys(this.allCbooks[cid] || {}).length; if (!(c.members || []).length && n) this.dissolved[cid] = { id: cid, name: c.name, dissolvedAt: c.dissolvedAt, count: n }; }
+    if (this.isAdmin) for (const [cid, c] of Object.entries(this.allCircles)) { const n = Object.values(this.allCbooks[cid] || {}).filter(b => b.deletedAt).length; if (!(c.members || []).length && n) this.dissolved[cid] = { id: cid, name: c.name, dissolvedAt: c.dissolvedAt, count: n }; }
     super.rebuild();
   }
   setDemoRole(r) { LS.set('tsundoku-demo-as', r); this._identity(); this._emit(); }
@@ -2523,6 +2676,8 @@ class LocalBackend extends LibraryBase {
     this.allCbooks = {}; for (const [cid, list] of Object.entries(d.circleBooks || {})) { this.allCbooks[cid] = {}; list.forEach(b => { this.allCbooks[cid][b.id] = b; }); }
     this.allCphotos = {}; for (const [cid, list] of Object.entries(d.circlePhotos || {})) { this.allCphotos[cid] = {}; list.forEach(p => { this.allCphotos[cid][p.id] = p; }); }
     this.allCtombs = {}; (d.circleBin || []).forEach(t => { this.allCtombs[t.id] = t; });
+    this.allReturns = {}; (d.returns || []).forEach(r => { this.allReturns[r.id] = r; });
+    this.allRetPhotos = {}; (d.returnPhotos || []).forEach(p => { this.allRetPhotos[p.id] = p; });
     this._migrateLocal();
   }
   // 示範資料（或測試直接寫進去的舊格式）一律歸到示範的管理者，舊格式的值為準
@@ -2554,6 +2709,7 @@ class LocalBackend extends LibraryBase {
     o.circleBooks = {}; for (const [cid, m] of Object.entries(this.allCbooks)) o.circleBooks[cid] = Object.values(m);
     o.circlePhotos = {}; for (const [cid, m] of Object.entries(this.allCphotos)) o.circlePhotos[cid] = Object.values(m);
     o.circleBin = Object.values(this.allCtombs);
+    o.returns = Object.values(this.allReturns); o.returnPhotos = Object.values(this.allRetPhotos);
     o.libraryOwner = DEMO_USERS.admin.uid;
     return o;
   }
@@ -2581,6 +2737,10 @@ class LocalBackend extends LibraryBase {
     else if (k === 'delCirclePhoto') delete cmap(this.allCphotos, a)[b];
     else if (k === 'circleBin') this.allCtombs[a] = b;
     else if (k === 'delCircleBin') delete this.allCtombs[a];
+    else if (k === 'ret') this.allReturns[a] = b;
+    else if (k === 'delRet') delete this.allReturns[a];
+    else if (k === 'retPhoto') this.allRetPhotos[a] = b;
+    else if (k === 'delRetPhoto') delete this.allRetPhotos[a];
   }
   async _batch(ops) { ops.forEach(op => this._apply(clone(op))); this.mine = this._person(this.me.uid); this.rebuild(); this._save(); }
   // 備份：自己的（含隱私書籍、自己在的小圈圈）全部；管理者另外帶每個人的閱讀紀錄和願望清單，但不含別人的隱私書籍
@@ -2619,8 +2779,27 @@ class LocalBackend extends LibraryBase {
   }
   async _photosAt(bookId, loc) { return Object.values(this._photoStore(loc)).filter(p => p.bookId === bookId).map(clone); }
   async _circleLeftovers(cid) { return { books: Object.values(this.allCbooks[cid] || {}), photos: Object.values(this.allCphotos[cid] || {}) }; }
+  async _retPhotos(ids) { return ids.map(id => this.allRetPhotos[id] ? clone(this.allRetPhotos[id]) : null); }
+  async _expiredReturns() { const now = Date.now(); return Object.values(this.allReturns).filter(r => r.expiresAt < now && (r.by === this.me.uid || this.isAdmin)).map(clone); }
+  // 示範版：解散的小圈圈由管理者整理
+  async housekeeping() {
+    if (this.isAdmin) for (const [cid, c] of Object.entries(this.allCircles)) {
+      if ((c.members || []).length) continue;
+      const live = Object.values(this.allCbooks[cid] || {}).filter(b => !b.deletedAt);
+      if (live.length) await this.settleDissolved(cid, c.name || '', live.map(clone));
+    }
+    return super.housekeeping();
+  }
   async setMember(email, data) { if (!this.isAdmin) return this._denied(); email = lowerEmail(email); this.members[email] = { ...(this.members[email] || {}), ...data, email }; this._save(); this.rebuild(); this._emit(); }
-  async removeMember(email) { if (!this.isAdmin) return this._denied(); delete this.members[lowerEmail(email)]; this._save(); this._emit(); }
+  async removeMember(email, opt = {}) {
+    if (!this.isAdmin) return this._denied(); email = lowerEmail(email);
+    const u = Object.values(DEMO_USERS).find(x => x.email === email), uid = (this.members[email] || {}).uid || (u && u.uid);
+    delete this.members[email]; this._save(); this.rebuild();
+    if (uid && opt.unbind) this._unbindUid(uid);
+    if (uid && opt.purge) await this.purgePerson(uid);
+    this._emit();
+  }
+  async purgePerson(uid) { const P = this._person(uid); let n = 0; for (const k of ['private', 'privatePhotos', 'privateBin', 'wishlist', 'reading']) { n += Object.keys(P[k] || {}).length; P[k] = {}; } this._save(); this.rebuild(); return n; }
   resetDemo() { this._load(demoSeed()); this._identity(); this._save(); this._emit(); }
 }
 
@@ -2771,7 +2950,8 @@ class FirebaseBackend extends LibraryBase {
         if (!fm()) this._emit();
       }, () => fm());
       // 家人名冊、小圈圈（我在裡面的、邀請我的）
-      this._listen('directory', '家人名冊', this.dcol('directory'), snap => { const m = {}; snap.forEach(d => { m[d.id] = (d.data() || {}).name || ''; }); this.directory = m; this._emit(); });
+      this._listen('directory', '家人名冊', this.dcol('directory'), snap => { const m = {}, rm = {}; snap.forEach(d => { const x = d.data() || {}; m[d.id] = x.name || ''; if (x.removed) rm[d.id] = true; }); this.directory = m; this.dirRemoved = rm; this.rebuild(); this._emit(); });
+      this._listen('returns', '要還給我的書', F.query(this.dcol('returns'), F.where('to', '==', me)), snap => { const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this.returns = m; this._emit(); });
       const circ = (field, store, label) => this._listen('circles-' + field, label, F.query(this.dcol('circles'), F.where(field, 'array-contains', me)), snap => {
         const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this[store] = m;
         this.circles = { ...this.cInv, ...this.cIn }; this._afterCircles(); this.rebuild(); this._emit();
@@ -2783,13 +2963,16 @@ class FirebaseBackend extends LibraryBase {
           this._watchPrivateBins(); this._emit();
         });
         this._listen('circleBin', '小圈圈回收桶', this.dcol('circleBin'), snap => { const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this.ctombs = m; this._emit(); });
-        // 解散的小圈圈：裡面還有書就列在回收桶；空的直接清掉
+        // 解散的小圈圈：還在的書——別人的還給他、家裡的回到家裡的書；回收桶裡的書列在回收桶；空了就清掉
         this._listen('dissolved', '解散的小圈圈', F.query(this.dcol('circles'), F.where('members', '==', [])), async snap => {
           const m = {};
           for (const d of snap.docs) {
-            let n = 0; try { n = (await F.getDocs(this.dcol('circles', d.id, 'books'))).size; } catch (e) {}
+            let books = []; try { books = (await F.getDocs(this.dcol('circles', d.id, 'books'))).docs.map(x => ({ ...x.data(), id: x.id })); } catch (e) {}
+            const live = books.filter(b => !b.deletedAt), n = books.length - live.length;
+            let ok = true;
+            if (live.length) { try { await this.settleDissolved(d.id, d.data().name || '', live); } catch (e) { ok = false; console.warn('[吋讀] 解散的小圈圈', e); } }
             if (n) m[d.id] = { id: d.id, name: d.data().name, dissolvedAt: d.data().dissolvedAt, count: n };
-            else this.purgeCircle(d.id).catch(() => {});
+            else if (ok) this.purgeCircleIfEmpty(d.id).catch(() => {});
           }
           this.dissolved = m; this._emit();
         });
@@ -2898,7 +3081,12 @@ class FirebaseBackend extends LibraryBase {
         else if (k === 'delCirclePhoto') b.delete(this.dref('circles', a, 'photos', x));
         else if (k === 'circleBin') b.set(this.dref('circleBin', a), clone(x));
         else if (k === 'delCircleBin') b.delete(this.dref('circleBin', a));
-        else if (k === 'move') b.set(this.dref('moves', a), clone(x));   // 搬家記號：規則靠它確認書是搬到小圈圈，不是被刪掉
+        else if (k === 'move') b.set(this.dref('moves', a), clone(x));
+        else if (k === 'ret') b.set(this.dref('returns', a), clone(x));
+        else if (k === 'delRet') b.delete(this.dref('returns', a));
+        else if (k === 'retPhoto') b.set(this.dref('returnPhotos', a), clone(x));
+        else if (k === 'delRetPhoto') b.delete(this.dref('returnPhotos', a));
+        else if (k === 'dir') b.set(this.dref('directory', a), clone(x), { merge: true });   // 搬家記號：規則靠它確認書是搬到小圈圈，不是被刪掉
       });
       commits.push(this._track(b.commit()));
     }
@@ -2916,6 +3104,32 @@ class FirebaseBackend extends LibraryBase {
     const col = loc === 'shared' ? this.dcol('photos') : loc === 'mine' ? this.dcol('people', this.me.uid, 'privatePhotos') : this.dcol('circles', loc.slice(2), 'photos');
     const snap = await this.F.getDocs(this.F.query(col, this.F.where('bookId', '==', bookId)));
     return snap.docs.map(d => ({ ...d.data(), id: d.id }));
+  }
+  async _retPhotos(ids) { return Promise.all(ids.map(id => this.F.getDoc(this.dref('returnPhotos', id)).then(s => s.exists() ? { ...s.data(), id: s.id } : null).catch(() => null))); }
+  async _expiredReturns() {
+    const F = this.F, out = {}, add = snap => snap.forEach(d => { out[d.id] = { ...d.data(), id: d.id }; });
+    try { add(await F.getDocs(F.query(this.dcol('returns'), F.where('by', '==', this.me.uid)))); } catch (e) {}
+    if (this.isAdmin) { try { add(await F.getDocs(F.query(this.dcol('returns'), F.where('expiresAt', '<', Date.now() - 864e5)))); } catch (e) {} }
+    return Object.values(out).filter(r => r.expiresAt < Date.now());
+  }
+  // 書庫管理者移出家人：在家人名冊做記號（他會自動退出小圈圈）；可以順便解除綁定、清掉他的隱私書籍和願望清單
+  async removeMember(email, opt = {}) {
+    if (!this.isAdmin) return this._denied(); email = lowerEmail(email);
+    const m = this.members[email] || {}, uid = m.uid;
+    delete this.members[email]; this._emit();
+    if (uid) { this.dirRemoved[uid] = true; await this._batch([['dir', uid, { uid, name: m.name || this.directory[uid] || '', removed: true, removedAt: nowISO() }]]); }
+    this._w(this.F.deleteDoc(this.dref('members', email)));
+    if (uid && opt.unbind) this._unbindUid(uid);
+    if (uid && opt.purge) await this.purgePerson(uid);
+  }
+  async purgePerson(uid) {
+    const F = this.F, ops = [];
+    for (const k of ['private', 'privatePhotos', 'privateBin', 'wishlist', 'reading']) {
+      try { (await F.getDocs(this.dcol('people', uid, k))).forEach(d => ops.push(['delMine', k, d.id, null, uid])); } catch (e) { console.warn('[吋讀] 清不掉', k, e); }
+    }
+    if (ops.length) await this._batch(ops);
+    Object.keys(this.privTrash).forEach(k => { if (k.startsWith(uid + '/')) delete this.privTrash[k]; });
+    this._emit(); return ops.length;
   }
   async _circleLeftovers(cid) {
     const [b, p] = await Promise.all([this.F.getDocs(this.dcol('circles', cid, 'books')), this.F.getDocs(this.dcol('circles', cid, 'photos'))]);
@@ -2973,7 +3187,6 @@ class FirebaseBackend extends LibraryBase {
     await this._batch(ops);
   }
   async setMember(email, data) { if (!this.isAdmin) return this._denied(); email = lowerEmail(email); this.members[email] = { ...(this.members[email] || {}), ...data, email }; this._emit(); this._w(this.F.setDoc(this.dref('members', email), { ...data, email }, { merge: true })); }
-  async removeMember(email) { if (!this.isAdmin) return this._denied(); email = lowerEmail(email); delete this.members[email]; this._emit(); this._w(this.F.deleteDoc(this.dref('members', email))); }
 }
 
 /* ---------- App 狀態 ---------- */
@@ -3141,6 +3354,9 @@ function syncNoteHTML() {
     const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
     h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  const bk0 = B(), rets = bk0 && bk0.myReturns ? bk0.myReturns() : [];
+  if (rets.length) { const nb = rets.filter(r => r.kind === 'book').length; h += `<div class="banner warn"><p>${esc(returnsWhy(rets))}${nb ? `，有 ${nb} 本你的書要決定放哪` : ''}。</p><button type="button" class="btn small primary" data-action="returns">${nb ? '處理' : '知道了'}</button></div>`; }
+  if (bk0 && bk0.removedInCircle) for (const c of bk0.myCircles()) { if (!bk0.isCircleManager(c.id)) continue; for (const u of bk0.removedInCircle(c.id)) { const n = bk0.circleBooksOf(c.id, u).length; if (n) h += `<div class="banner warn"><p>「${esc(personName(u))}」已經不是家人了，他在小圈圈「${esc(c.name)}」裡有 ${n} 本書要處理。</p><button type="button" class="btn small primary" data-action="removed-member" data-cid="${c.id}" data-uid="${esc(u)}">處理</button></div>`; } }
   const oreqs = B() && B().ownerReqsForMe ? B().ownerReqsForMe() : [];
   if (oreqs.length) h += `<div class="banner"><p>有 ${oreqs.length} 件所有者變更等你確認。</p><button type="button" class="btn small primary" data-action="owner-reqs">查看</button></div>`;
   const strays = canEdit() && B().strayShared ? B().strayShared() : [];
@@ -4645,6 +4861,7 @@ Object.assign(V, {
     body += rows.length ? `<section class="card infolist"><dl>${rows.map(([k, val]) => `<div><dt>${k}</dt><dd>${Array.isArray(val) ? val.map(esc).join('<br>') : esc(val)}</dd></div>`).join('')}</dl>${(b.refSubjects || []).length ? `<p class="hint" style="margin-top:8px">書目庫的主題：${esc(b.refSubjects.join('、'))}</p>` : ''}</section>` : '';
     if (b.summary) body += `<section class="group"><h2>摘要</h2><p class="prose">${esc(b.summary)}</p></section>`;
     body += `<section class="group"><h2>心得</h2><div class="card"><p class="${b.review ? 'prose' : 'hint'}" style="margin:0">${b.review ? esc(b.review) : '還沒寫心得。'}</p></div></section>`;
+    body += ownerLogHTML(b);
     body += `<section class="group"><h2>整理用的照片</h2><div class="card">${app.photoCache[v.id] === null ? '<p class="hint">讀取中…</p>' : photos.length ? `<div class="photos">${photos.map(p => `<button type="button" class="pthumb" data-action="view-photo" data-id="${p.id}" data-book="${b.id}"><img src="${p.data}" alt="${KIND_LABEL[p.kind] || '照片'}"><span>${KIND_LABEL[p.kind] || '照片'}</span></button>`).join('')}</div>` : '<p class="hint">沒有整理用的照片。</p>'}${(b.photoBin || []).length && canEdit() ? `<p class="hint binnote">${b.photoBin.length} 張照片在回收桶，${binLeft(b.photoBin[0].at)} 天後清除。<button type="button" class="link" data-action="bin-restore-book" data-id="${b.id}">拿回來</button></p>` : ''}
       ${mayEditBook(b) && !isWish ? `<div class="switch-row"><span><b>資料已確認</b><span class="small muted">補完資料後打開，書就不會出現在「待補資料」裡${binOn() ? `；照片會移到回收桶，${binDays()} 天後清除` : ''}。</span></span><button type="button" class="switch" role="switch" aria-checked="${!!b.verified}" aria-label="資料已確認" data-action="toggle-verified" data-id="${b.id}"></button></div>` : ''}</div></section>`;
     if (navIds && navIds.length > 1) body += `<p class="hint navhint">左右滑動可以切換上一本、下一本</p>`;
@@ -5094,11 +5311,16 @@ function undoOwner(o) {
 function ownerSectionHTML(b) {
   const bk = B(), r = b.ownerReq;
   let h = '';
+  if (!r) return '';
   if (r) {
     const mine = r.by === bk.me.uid, can = bk.canApproveOwner(b);
     h += `<section class="card ownerreq"><p style="margin:0"><b>所有者變更待確認</b></p><p class="small" style="margin:4px 0 0">「${esc(r.from || '未填')}」→「${esc(r.to || '未填')}」・${esc(r.byName || personName(r.by))} 申請，等${esc(approverText(bk.ownerApprover(b, r.by), b))}同意</p>
       ${can ? `<div class="grid2" style="margin-top:10px"><button type="button" class="btn soft" data-action="owner-reject" data-id="${b.id}">拒絕</button><button type="button" class="btn primary" data-action="owner-approve" data-id="${b.id}">同意</button></div>` : mine ? `<button type="button" class="btn small ghost" data-action="owner-cancel" data-id="${b.id}" style="margin-top:8px">取消申請</button>` : ''}</section>`;
   }
+  return h;
+}
+function ownerLogHTML(b) {
+  let h = '';
   const log = b.ownerLog || [];
   if (log.length) h += `<section class="group"><h2>所有者紀錄</h2><div class="card"><ul class="ownerlog">${log.slice().reverse().map(x => `<li><span class="small muted">${esc(fmtDate(x.at))}</span> 「${esc(x.from || '未填')}」→「${esc(x.to || '未填')}」<span class="small muted">・${esc(x.byName || personName(x.by))}${x.undo ? '復原' : '改的'}${x.okBy ? `，${esc(x.okName || personName(x.okBy))}同意` : ''}</span></li>`).join('')}</ul></div></section>`;
   return h;
@@ -6377,7 +6599,7 @@ function circlesHTML() {
 }
 // 從家人名冊挑人（打勾）
 function pickPeople(title, exclude, hint = '', allowNone = false) {
-  const b = B(), people = Object.entries(b.directory || {}).filter(([uid]) => uid !== b.me.uid && !exclude.includes(uid)).sort((x, y) => zhColl.compare(x[1], y[1]));
+  const b = B(), people = Object.entries(b.directory || {}).filter(([uid]) => uid !== b.me.uid && !exclude.includes(uid) && !b.isRemovedUid(uid)).sort((x, y) => zhColl.compare(x[1], y[1]));
   return dialog({
     title, focus: false,
     body: `${hint}${people.length ? `<div class="list pickrows">${people.map(([uid, n]) => `<label class="row"><input type="checkbox" value="${esc(uid)}"><span class="tx"><b>${esc(n || '家人')}</b></span></label>`).join('')}</div>` : '<p class="hint">還沒有可以選的人。家人要先登入吋讀一次，才會出現在這裡。</p>'}
@@ -6394,20 +6616,129 @@ async function circleNew() {
   if (dup && !(await confirmBox('已經有相同成員的小圈圈', `已經有相同成員的小圈圈「${dup.name}」，確定要再新增一個小圈圈嗎？`, '新增'))) return;
   b.createCircle(name, uids); toast(uids.length ? `已建立「${name}」，等對方接受邀請` : `已建立「${name}」`); render();
 }
+/* ---------- 小圈圈管理者、請人離開、還給你的書（0.7.1） ---------- */
+// 圈裡的人：管理者可以交棒、請人離開；已經不是家人的人要先處理他的書
+async function circleMemberAction(cid, uid) {
+  const b = B(), c = b.circles[cid]; if (!c || !b.isCircleManager(cid) || uid === b.me.uid) return;
+  const name = personName(uid), removed = b.isRemovedUid(uid), n = b.circleBooksOf(cid, uid).length;
+  const r = await dialog({
+    title: name, vertical: true,
+    body: removed ? `<p>「${esc(name)}」已經不是家人了。${n ? `他在圈裡有 ${n} 本自己的書，要先決定怎麼處理。` : ''}</p>` : `<p class="hint" style="margin:0">${n ? `他在圈裡有 ${n} 本自己的書（所有者是他）。` : '他在圈裡沒有自己的書。'}</p>`,
+    actions: [...(removed ? [{ label: n ? '處理他的書' : '移出小圈圈', kind: 'primary', value: 'removed' }] : [{ label: '交給他管理', kind: 'soft', value: 'transfer' }, { label: '請他離開', kind: 'danger', value: 'kick' }]), { label: '取消', kind: 'ghost', value: null }]
+  });
+  if (r === 'removed') return removedMemberFlow(cid, uid);
+  if (r === 'transfer') {
+    if (!(await confirmBox(`交給「${name}」管理？`, `之後只有「${esc(name)}」能請人離開「${esc(c.name)}」。你還是圈裡的人。`, '交給他'))) return;
+    b.transferCircle(cid, uid); toast(`「${c.name}」交給 ${name} 管理了`); return;
+  }
+  if (r === 'kick') {
+    if (!(await confirmBox(`請「${name}」離開「${c.name}」？`, `${n ? `他自己的 ${n} 本書（所有者是他）會離開小圈圈，等他下次打開吋讀時決定放哪；${RETURN_DAYS} 天沒處理就回到家裡的書。` : ''}其他的書留在圈裡。他會收到通知。`, '請他離開', true))) return;
+    toast('處理中…');
+    try { await b.kickFromCircle(cid, uid); toast(`「${name}」已經離開「${c.name}」`); } catch (e) { toast(errMsg(e), 'err'); }
+  }
+}
+// 勾選 → 選做法，直到清單清空（退出、處理被移出家人的人的書、領回自己的書共用）
+async function pickBooksLoop({ title, hint, list, acts, done }) {
+  const kept = new Set();
+  for (;;) {
+    const books = list().filter(x => !kept.has(x.id)).sort((x, y) => zhColl.compare(x.title || '', y.title || ''));
+    if (!books.length) return true;
+    const r = await dialog({
+      title, sheet: true, focus: false,
+      body: `<p class="hint" style="margin-top:0">${hint}勾選幾本、選一個做法，直到清單清空。</p>
+        <label class="row" style="padding:6px 2px"><input type="checkbox" id="lv-all" style="width:22px;height:22px;accent-color:var(--brown)"><span class="tx"><b>全選</b></span></label>
+        <div class="list pickrows lvlist">${books.map(x => `<label class="row"><input type="checkbox" value="${x.id}">${coverThumb(x, 'thumb')}<span class="tx"><b>${esc(x.title || '書名待補')}</b><span>${esc(authorsText(x) || '作者待補')}</span></span></label>`).join('')}</div>
+        <div class="lvacts">${acts.map(a => `<button type="button" class="btn ${a.kind || 'soft'}" data-act="${a.v}">${a.label}</button>`).join('')}</div>`,
+      actions: [{ label: '先不要', kind: 'ghost', value: null }],
+      onOpen: (el, close) => {
+        const boxes = () => [...el.querySelectorAll('.lvlist input')];
+        el.querySelector('#lv-all').addEventListener('change', ev => boxes().forEach(x => { x.checked = ev.target.checked; }));
+        el.querySelector('.lvacts').addEventListener('click', ev => {
+          const t = ev.target.closest('[data-act]'); if (!t) return;
+          const ids = boxes().filter(x => x.checked).map(x => x.value);
+          if (!ids.length) { toast('先勾選要處理的書', 'err'); return; }
+          close({ act: t.dataset.act, ids });
+        });
+      }
+    });
+    if (!r) return false;
+    if (r.act === 'keep') r.ids.forEach(id => kept.add(id));
+    else await done(r.act, r.ids);
+  }
+}
+// 小圈圈的管理者：已經不是家人的人，他在圈裡的書（留在圈裡／公開／丟掉），處理完把他移出
+async function removedMemberFlow(cid, uid) {
+  const b = B(), c = b.circles[cid]; if (!c) return;
+  const name = personName(uid);
+  const ok = await pickBooksLoop({
+    title: `「${name}」在「${c.name}」的書`, hint: `「${esc(name)}」已經不是家人了，他自己的書（所有者是他）要怎麼處理？`,
+    list: () => b.circleBooksOf(cid, uid).map(x => b.cache.books[x.id] || x),
+    acts: [{ v: 'keep', label: '留在圈裡' }, ...(canEdit() ? [{ v: 'pub', label: '公開' }] : []), { v: 'bin', label: '丟掉', kind: 'danger' }],
+    done: async (act, ids) => {
+      for (const id of ids) { const x = b.cache.books[id]; if (!x) continue; if (act === 'pub') b.put('books', { ...x, circle: null, private: false, _noOwnerRule: true }); else if (act === 'bin') b.binBook(id); }
+      toast(act === 'pub' ? `已公開（${ids.length} 本）` : `已丟進回收桶（${ids.length} 本）`);
+    }
+  });
+  if (!ok) return;
+  await b.dropFromCircle(cid, uid); toast(`「${name}」已經移出「${c.name}」`); render();
+}
+// 為什麼還給我：被請出小圈圈、小圈圈解散
+function returnsWhy(rets) {
+  const names = why => [...new Set(rets.filter(r => (r.why || 'kick') === why).map(r => r.circleName))].map(n => `「${n}」`).join('、');
+  return [names('kick') && `你已經不在小圈圈${names('kick')}裡了`, names('dissolve') && `小圈圈${names('dissolve')}解散了`].filter(Boolean).join('；');
+}
+// 還給我的書：放哪（公開／鎖隱私／丟掉）；只有通知的話，看過就清掉
+async function returnsFlow() {
+  const b = B(), all = b.myReturns(); if (!all.length) return;
+  const books = all.filter(r => r.kind === 'book'), why = returnsWhy(all);
+  if (books.length) {
+    const left = Math.max(0, Math.ceil((Math.min(...books.map(r => r.expiresAt)) - Date.now()) / 864e5));
+    const ok = await pickBooksLoop({
+      title: '還給你的書', hint: `${esc(why)}，你自己的書要放哪？${left} 天內沒處理，會自動回到家裡的書。`,
+      list: () => b.myReturns().filter(r => r.kind === 'book').map(r => ({ ...r.book, id: r.id })),
+      acts: [...(canEdit() ? [{ v: 'pub', label: '公開' }] : []), { v: 'me', label: '鎖隱私' }, { v: 'bin', label: '丟掉', kind: 'danger' }],
+      done: async (act, ids) => { const n = await b.claimReturns(ids, act); toast({ pub: '已公開', me: '已改成只有你看得到', bin: '已丟進回收桶' }[act] + `（${n} 本）`); }
+    });
+    if (!ok) { render(); return; }
+  } else await infoBox('小圈圈', `<p>${esc(why)}。</p>`);
+  b.myReturns().filter(r => r.kind === 'notice').forEach(r => b.dismissNotice(r.id));
+  render();
+}
+// 書庫管理者移出家人：要不要解除他綁定的名字、清掉他的隱私書籍
+async function removeMemberFlow(m) {
+  const b = B(), uid = m.uid || '', names = uid ? (b.meta.owners || []).filter(n => b.ownerUid(n) === uid) : [];
+  const nb = Object.values(b.cache.books).filter(x => names.includes(x.owner)).length;
+  const sw = (id, on, title, sub) => `<div class="switch-row"><span><b>${title}</b><span class="small muted">${sub}</span></span><button type="button" class="switch" role="switch" id="${id}" aria-checked="${on}" aria-label="${title}"></button></div>`;
+  const r = await dialog({
+    title: `移出「${m.name || m.email}」？`,
+    body: `<p>他之後就看不到書庫了，也會自動退出所有小圈圈；他在圈裡自己的書，由那個圈的管理者決定怎麼處理。</p>
+      ${names.length ? sw('rm-unbind', true, `「${esc(names.join('」「'))}」解除綁定`, `他的 ${nb} 本書（你看得到的）變成家裡的書`) : ''}
+      ${uid ? sw('rm-purge', false, '清掉他的隱私書籍和願望清單', '連閱讀紀錄一起清掉。你看不到書名，清掉就救不回來；不清的話，再加回來就會恢復') : ''}`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '移出', kind: 'danger', get: el => ({ unbind: el.querySelector('#rm-unbind')?.getAttribute('aria-checked') === 'true', purge: el.querySelector('#rm-purge')?.getAttribute('aria-checked') === 'true' }) }],
+    onOpen: el => el.addEventListener('click', ev => { const t = ev.target.closest('.switch'); if (t) t.setAttribute('aria-checked', String(t.getAttribute('aria-checked') !== 'true')); })
+  });
+  if (!r) return false;
+  if (r.purge && !(await confirmBox('真的要清掉？', `「${m.name || m.email}」的隱私書籍、願望清單和閱讀紀錄會永久刪除，救不回來。`, '清掉', true))) return false;
+  await b.removeMember(m.email, r); toast('已移出名單'); return true;
+}
+// 打開吋讀幾秒後做一次（小圈圈要先同步好）
+function scheduleHousekeeping() { setTimeout(() => { const b = B(); if (b && b.housekeeping && app.screen === 'main') b.housekeeping().then(() => render()).catch(e => console.warn('[吋讀] housekeeping', e)); }, 4000); }
 async function circleOpen(cid) {
   for (;;) {
     const b = B(), c = b.circles[cid]; if (!c || !b.inCircle(cid)) { render(); return; }
+    const mgr = b.circleManager(c), iAmMgr = mgr === b.me.uid;
     const r = await dialog({
       title: c.name, focus: false,
-      body: `<p class="small muted" style="margin:0">成員</p><div class="cmembers">${(c.members || []).map(u => `<span class="chip">${esc(personName(u))}${u === b.me.uid ? '（你）' : ''}</span>`).join('')}</div>
+      body: `<p class="small muted" style="margin:0">成員${iAmMgr && (c.members || []).length > 1 ? '（點名字可以交給他管理、請他離開）' : ''}</p><div class="cmembers">${(c.members || []).map(u => { const lab = `${esc(personName(u))}${u === b.me.uid ? '（你）' : ''}${u === mgr ? '・管理者' : ''}${b.isRemovedUid(u) ? '（已不是家人）' : ''}`; return iAmMgr && u !== b.me.uid ? `<button type="button" class="chip${b.isRemovedUid(u) ? ' warn' : ''}" data-member="${esc(u)}">${lab}</button>` : `<span class="chip">${lab}</span>`; }).join('')}</div>
         ${(c.pending || []).length ? `<p class="small muted" style="margin:0">邀請中</p><div class="cmembers cpend">${c.pending.map(u => `<span class="chip line">${esc(personName(u))}<button type="button" data-cancel="${esc(u)}" aria-label="取消邀請">×</button></span>`).join('')}</div>` : ''}
-        <p class="hint" style="margin:0">圈裡的人都能新增、修改這裡的書；其他人（包括管理者）看不到。</p>`,
+        <p class="hint" style="margin:0">圈裡的人都能新增、修改這裡的書；其他人（包括書庫管理者）看不到。${iAmMgr ? '你是這個小圈圈的管理者：可以請人離開，或交給別人管理。' : ''}</p>`,
       vertical: true,
       actions: [{ label: '邀請更多人', kind: 'soft', value: 'invite' }, { label: '改名', kind: 'soft', value: 'rename' }, { label: '退出小圈圈', kind: 'danger ghost', value: 'leave' }, { label: '完成', kind: 'primary', value: null }],
-      onOpen: (el, close) => el.addEventListener('click', ev => { const t = ev.target.closest('[data-cancel]'); if (t) close({ cancel: t.dataset.cancel }); })
+      onOpen: (el, close) => el.addEventListener('click', ev => { const t = ev.target.closest('[data-cancel]'); if (t) close({ cancel: t.dataset.cancel }); const mb = ev.target.closest('[data-member]'); if (mb) close({ member: mb.dataset.member }); })
     });
     if (!r) { render(); return; }
     if (r.cancel) { b.cancelInvite(cid, r.cancel); toast('已取消邀請'); continue; }
+    if (r.member) { await circleMemberAction(cid, r.member); continue; }
     if (r === 'rename') { const n = await promptBox('改名', '小圈圈的名字', c.name, '', 20); if (n) { b.renameCircle(cid, n); toast('已改名'); } continue; }
     if (r === 'invite') {
       const uids = await pickPeople(`邀請誰加入「${c.name}」？`, [...(c.members || []), ...(c.pending || [])]); if (!uids) continue;
@@ -6421,49 +6752,41 @@ async function circleOpen(cid) {
 // 退出：先處理書（勾選 → 選做法，直到清單清空），最後確認
 async function leaveCircleFlow(cid) {
   const b = B(), c = b.circles[cid]; if (!c) return false;
-  const last = (c.members || []).length <= 1, name = c.name, kept = new Set();
-  for (;;) {
-    const books = Object.values(b.cache.books).filter(x => x.circle === cid && (last || x.circleBy === b.me.uid) && !kept.has(x.id)).sort((x, y) => zhColl.compare(x.title || '', y.title || ''));
-    if (!books.length) break;
-    const r = await dialog({
-      title: last ? `你是「${name}」最後一個人` : `退出「${name}」前`, sheet: true, focus: false,
-      body: `<p class="hint" style="margin-top:0">${last ? `你退出後「${esc(name)}」就解散了，圈裡的書要怎麼處理？` : '你放進來的書要怎麼處理？'}勾選幾本、選一個做法，直到清單清空。</p>
-        <label class="row" style="padding:6px 2px"><input type="checkbox" id="lv-all" style="width:22px;height:22px;accent-color:var(--brown)"><span class="tx"><b>全選</b></span></label>
-        <div class="list pickrows lvlist">${books.map(x => `<label class="row"><input type="checkbox" value="${x.id}">${coverThumb(x, 'thumb')}<span class="tx"><b>${esc(x.title || '書名待補')}</b><span>${esc(authorsText(x) || '作者待補')}</span></span></label>`).join('')}</div>
-        <div class="lvacts">${last ? '' : '<button type="button" class="btn soft" data-act="keep">留在圈裡</button>'}${canEdit() ? '<button type="button" class="btn soft" data-act="pub">公開</button>' : ''}<button type="button" class="btn soft" data-act="me">鎖隱私</button><button type="button" class="btn danger" data-act="bin">丟掉</button></div>`,
-      actions: [{ label: '先不退出', kind: 'ghost', value: null }],
-      onOpen: (el, close) => {
-        const boxes = () => [...el.querySelectorAll('.lvlist input')];
-        el.querySelector('#lv-all').addEventListener('change', ev => boxes().forEach(x => { x.checked = ev.target.checked; }));
-        el.querySelector('.lvacts').addEventListener('click', ev => {
-          const t = ev.target.closest('[data-act]'); if (!t) return;
-          const ids = boxes().filter(x => x.checked).map(x => x.value);
-          if (!ids.length) { toast('先勾選要處理的書', 'err'); return; }
-          close({ act: t.dataset.act, ids });
-        });
+  const last = (c.members || []).length <= 1, name = c.name;
+  const ok = await pickBooksLoop({
+    title: last ? `你是「${name}」最後一個人` : `退出「${name}」前`,
+    hint: last ? `你退出後「${esc(name)}」就解散了。先決定你自己的書（所有者是你）放哪；家裡的書會回到家裡的書，別人的書會還給他們。` : '你自己的書（所有者是你）要怎麼處理？其他的書會留在圈裡。',
+    list: () => Object.values(b.cache.books).filter(x => x.circle === cid && b.isMyBook(x)),
+    acts: [...(last ? [] : [{ v: 'keep', label: '留在圈裡' }]), ...(canEdit() ? [{ v: 'pub', label: '公開' }] : []), { v: 'me', label: '鎖隱私' }, { v: 'bin', label: '丟掉', kind: 'danger' }],
+    done: async (act, ids) => {
+      for (const id of ids) {
+        const x = b.cache.books[id]; if (!x) continue;
+        if (act === 'pub') b.put('books', { ...x, circle: null, private: false });
+        else if (act === 'me') b.put('books', { ...x, circle: null, private: true });
+        else if (act === 'bin') {
+          if (last) { b.put('books', { ...x, circle: null, private: true, _noOwnerRule: true }); b.binBook(id, 'circle:' + name); }   // 圈要解散了：丟進自己的回收桶，之後還能還原
+          else b.binBook(id);
+        }
       }
-    });
-    if (!r) return false;
-    let notMine = 0;
-    for (const id of r.ids) {
-      const x = b.cache.books[id]; if (!x) continue;
-      if (r.act === 'me' && !b.isMyBook(x)) { notMine++; continue; }   // 隱私只能放自己的書
-      if (r.act === 'keep') kept.add(id);
-      else if (r.act === 'pub') b.put('books', { ...x, circle: null, private: false });
-      else if (r.act === 'me') b.put('books', { ...x, circle: null, private: true });
-      else if (r.act === 'bin') {
-        if (last) { b.put('books', { ...x, circle: null, private: true, _noOwnerRule: true }); b.binBook(id, 'circle:' + name); }   // 圈要解散了：丟進自己的回收桶，之後還能還原
-        else b.binBook(id);
-      }
+      toast({ pub: '已公開', me: '已改成只有你看得到', bin: '已丟進回收桶' }[act] + `（${ids.length} 本）`);
     }
-    if (notMine) toast(`${notMine} 本不是你的書，不能鎖隱私（隱私只能放自己的書）`, 'err');
-    if (r.ids.length > notMine) toast({ keep: '留在圈裡', pub: '已公開', me: '已改成只有你看得到', bin: '已丟進回收桶' }[r.act] + `（${r.ids.length - notMine} 本）`);
-  }
-  const binLeft = last ? Object.values(b.trash || {}).filter(x => x.circle === cid).length : 0;
-  const ok = await confirmBox(`退出「${name}」？`, last
-    ? `你是最後一個人，退出後「${name}」就解散了${(c.pending || []).length ? '，還沒接受的邀請也會取消' : ''}。${binLeft ? `回收桶裡還有 ${binLeft} 本這個小圈圈的書，` : '如果還有你看不到的書，'}之後交給管理者永久刪除（他看不到書名）。`
-    : `退出後就看不到「${name}」裡的書了。要再加入，請圈裡的人再邀請你。`, '退出', true);
+  });
   if (!ok) return false;
+  let msg = `退出後就看不到「${name}」裡的書了。要再加入，請圈裡的人再邀請你。`;
+  if (last) {
+    const left = Object.values(b.cbooks[cid] || {}).filter(x => !x.deletedAt && b.ownerUid(x.owner) !== b.me.uid);
+    const others = left.filter(x => { const u = b.ownerUid(x.owner); return u && b.isFamilyUid(u) && !b.isRemovedUid(u); }).length, home = left.length - others;
+    const binLeft = Object.values(b.trash || {}).filter(x => x.circle === cid).length;
+    msg = `你是最後一個人，退出後「${name}」就解散了${(c.pending || []).length ? '，還沒接受的邀請也會取消' : ''}。`
+      + (home ? (canEdit() ? `家裡的 ${home} 本書會回到家裡的書。` : `家裡的 ${home} 本書交給管理者放回家裡的書。`) : '')
+      + (others ? `別人的 ${others} 本書會還給他們，他們下次打開吋讀時決定放哪。` : '')
+      + (binLeft ? `回收桶裡還有 ${binLeft} 本這個小圈圈的書，之後交給管理者永久刪除（他看不到書名）。` : '');
+  } else if (b.isCircleManager(cid)) {
+    const next = (c.members || []).find(u => u !== b.me.uid && !b.isRemovedUid(u));
+    if (next) msg += `管理者會交給「${personName(next)}」。`;
+  }
+  if (!(await confirmBox(`退出「${name}」？`, msg, '退出', true))) return false;
+  if (last) { toast('處理中…'); await b.settleLastLeave(cid); }
   b.leaveCircle(cid); toast(`已退出「${name}」`); return true;
 }
 
@@ -6511,10 +6834,7 @@ async function memberDialog(email) {
     })
   });
   if (!r) return;
-  if (r.del) {
-    if (!(await confirmBox('移出名單？', `${m.name || m.email} 之後就看不到書庫了。他自己的閱讀紀錄還會留著，再加回來就會恢復。`, '移出', true))) return;
-    await b.removeMember(m.email); toast('已移出名單'); render(); return;
-  }
+  if (r.del) { if (await removeMemberFlow(m)) render(); return; }
   await b.setMember(r.email, m ? { name: r.name, role: r.role, minor: r.minor } : { name: r.name, role: r.role, minor: r.minor, addedAt: nowISO() });
   toast(m ? '已更新' : `已加入 ${r.name || r.email}`); render();
   if (!m && b.kind === 'firebase') inviteDialog();
@@ -6813,6 +7133,7 @@ async function offerHantFix() {
   if (r.ids && r.ids.length) toast(`已把 ${r.ids.length} 本改成正體中文`);
 }
 async function afterEnterMain() {
+  scheduleHousekeeping();
   if (app.mode === 'firebase') {
     checkUpdate(true);
     if (LS.get('tsundoku-clear-failed')) { LS.del('tsundoku-clear-failed'); toast('暫存資料沒有清掉：如果別的分頁也開著吋讀，請先關掉再試一次', 'err'); }
@@ -6960,6 +7281,20 @@ service cloud.firestore {
       function inCircle(cid) {
         return canRead() && request.auth.uid in get(circlePath(cid)).data.members;
       }
+      // 被移出家人名單的人（管理者移出時在家人名冊上做記號）
+      function dirPath(uid) {
+        return /databases/$(database)/documents/users/$(lib)/directory/$(uid);
+      }
+      function removedUid(uid) {
+        return exists(dirPath(uid)) && get(dirPath(uid)).data.get('removed', false) == true;
+      }
+      // 小圈圈的管理者：建立的人（可以轉讓）；管理者已經不在圈裡或不是家人了，圈裡的人都可以代理
+      function circleMgr(c) {
+        return c.get('manager', c.get('createdBy', ''));
+      }
+      function actsAsManager(c) {
+        return request.auth.uid == circleMgr(c) || !(circleMgr(c) in c.members) || removedUid(circleMgr(c));
+      }
       // 書搬到小圈圈：同一批寫入要有搬家記號，而且書真的出現在那個小圈圈裡
       function movePath(bookId) {
         return /databases/$(database)/documents/users/$(lib)/moves/$(bookId);
@@ -7047,14 +7382,16 @@ service cloud.firestore {
       // 隱私書籍：只有本人能看、能改；本人不能直接刪（要丟回收桶），只有管理者能永久刪除。
       // 例外：取消隱私或改成願望清單時，本人可以把它搬走（同時要寫到共用書庫或自己的願望清單）
       match /people/{uid}/private/{id} {
-        allow read, create, update: if isSelf(uid);
+        allow read: if isSelf(uid) || (isOwner() && removedUid(uid));   // 被移出家人名單的人，管理者才能清掉他的隱私書籍
+        allow create, update: if isSelf(uid);
         allow delete: if isOwner()
           || (isSelf(uid) && (existsAfter(/databases/$(database)/documents/users/$(lib)/books/$(id))
                               || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(uid)/wishlist/$(id))
                               || movedToCircle(id)));
       }
       match /people/{uid}/privatePhotos/{id} {
-        allow read, create, update: if isSelf(uid);
+        allow read: if isSelf(uid) || (isOwner() && removedUid(uid));
+        allow create, update: if isSelf(uid);
         allow delete: if isSelf(uid) || isOwner();
       }
       match /people/{uid}/privateBin/{id} {
@@ -7062,17 +7399,31 @@ service cloud.firestore {
         allow create, update: if isSelf(uid);
         allow delete: if isSelf(uid) || isOwner();
       }
-      // 家人名冊：大家都能看；每個人只能寫自己那一筆
+      // 家人名冊：大家都能看；每個人只能寫自己那一筆；管理者移出家人時會做記號
       match /directory/{uid} {
         allow read: if canRead();
-        allow write: if isSelf(uid);
+        allow write: if isSelf(uid) || isOwner();
+      }
+      // 要還給某人的書（被請出小圈圈、小圈圈解散）：本人和送出的人看得到；30 天沒領，管理者也看得到，會放回家裡的書
+      match /returns/{id} {
+        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
+          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
+        allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
+      }
+      match /returnPhotos/{id} {
+        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
+          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
+        allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }
       match /moves/{id} {
         allow read, create, update: if canRead();
         allow delete: if isOwner();
       }
-      // 小圈圈：只有成員和被邀請的人看得到（管理者也一樣）；大家平等。
+      // 小圈圈：只有成員和被邀請的人看得到（書庫管理者也一樣）。
       //   成員：可以改名、邀請、取消邀請、自己退出（不能直接把別人加進成員）
+      //   小圈圈的管理者：還可以請人離開、把管理者交給圈裡的人
       //   最後一個人退出：成員變成空的（解散），裡面剩下的書（例如初心者看不到的）由管理者永久刪除
       //   被邀請的人：只能接受（把自己從 pending 移到 members）或拒絕（把自己從 pending 拿掉）
       match /circles/{cid} {
@@ -7082,7 +7433,13 @@ service cloud.firestore {
         allow update: if canRead() && (
           (request.auth.uid in resource.data.members
             && (request.resource.data.members == resource.data.members
-                || request.resource.data.members == resource.data.members.removeAll([request.auth.uid])))
+                || request.resource.data.members == resource.data.members.removeAll([request.auth.uid])
+                || (actsAsManager(resource.data)
+                    && request.auth.uid in request.resource.data.members
+                    && resource.data.members.toSet().hasAll(request.resource.data.members)))
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['manager'])
+                || (actsAsManager(resource.data)
+                    && (request.resource.data.members.size() == 0 || request.resource.data.manager in request.resource.data.members))))
           || (request.auth.uid in resource.data.pending && !(request.auth.uid in resource.data.members)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'pending', 'updatedAt'])
             && request.resource.data.pending == resource.data.pending.removeAll([request.auth.uid])
@@ -7098,6 +7455,7 @@ service cloud.firestore {
             || (inCircle(cid) && (existsAfter(/databases/$(database)/documents/users/$(lib)/books/$(id))
                                   || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/private/$(id))
                                   || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/wishlist/$(id))
+                                  || existsAfter(/databases/$(database)/documents/users/$(lib)/returns/$(id))
                                   || movedToCircle(id)));
         }
         match /photos/{id} {
@@ -7234,7 +7592,7 @@ document.addEventListener('click', async e => {
     case 'seg': {
       const s = el.dataset.seg, v = el.dataset.v;
       if (s.startsWith('bk-') || s.startsWith('pick-')) { segExtra(s, v); break; }
-      if (s === 'demo-role') { B().setDemoRole(v); toast(`現在是「${ROLE_LABEL[v]}」的身分`); render(); break; }
+      if (s === 'demo-role') { B().setDemoRole(v); toast(`現在是「${ROLE_LABEL[v]}」的身分`); render(); scheduleHousekeeping(); break; }
       if (s === 'ed-depth') d.defaultDepth = +v;
       else if (s === 'ed-numbering') d.numbering = v;
       else if (s === 'ed-tool') app.edTool = v;
@@ -7265,6 +7623,8 @@ document.addEventListener('click', async e => {
     case 'app-update': appUpdate(); break;
     case 'fix-strays': fixStraysFlow(); break;
     case 'owner-reqs': ownerReqsDialog(); break;
+    case 'returns': returnsFlow(); break;
+    case 'removed-member': removedMemberFlow(el.dataset.cid, el.dataset.uid); break;
     case 'owner-approve': B().resolveOwnerReq(el.dataset.id, true); toast('已同意'); render(); break;
     case 'owner-reject': B().resolveOwnerReq(el.dataset.id, false); toast('已拒絕'); render(); break;
     case 'owner-cancel': B().cancelOwnerReq(el.dataset.id); toast('已取消申請'); render(); break;

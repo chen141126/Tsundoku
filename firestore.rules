@@ -50,6 +50,20 @@ service cloud.firestore {
       function inCircle(cid) {
         return canRead() && request.auth.uid in get(circlePath(cid)).data.members;
       }
+      // 被移出家人名單的人（管理者移出時在家人名冊上做記號）
+      function dirPath(uid) {
+        return /databases/$(database)/documents/users/$(lib)/directory/$(uid);
+      }
+      function removedUid(uid) {
+        return exists(dirPath(uid)) && get(dirPath(uid)).data.get('removed', false) == true;
+      }
+      // 小圈圈的管理者：建立的人（可以轉讓）；管理者已經不在圈裡或不是家人了，圈裡的人都可以代理
+      function circleMgr(c) {
+        return c.get('manager', c.get('createdBy', ''));
+      }
+      function actsAsManager(c) {
+        return request.auth.uid == circleMgr(c) || !(circleMgr(c) in c.members) || removedUid(circleMgr(c));
+      }
       // 書搬到小圈圈：同一批寫入要有搬家記號，而且書真的出現在那個小圈圈裡
       function movePath(bookId) {
         return /databases/$(database)/documents/users/$(lib)/moves/$(bookId);
@@ -137,14 +151,16 @@ service cloud.firestore {
       // 隱私書籍：只有本人能看、能改；本人不能直接刪（要丟回收桶），只有管理者能永久刪除。
       // 例外：取消隱私或改成願望清單時，本人可以把它搬走（同時要寫到共用書庫或自己的願望清單）
       match /people/{uid}/private/{id} {
-        allow read, create, update: if isSelf(uid);
+        allow read: if isSelf(uid) || (isOwner() && removedUid(uid));   // 被移出家人名單的人，管理者才能清掉他的隱私書籍
+        allow create, update: if isSelf(uid);
         allow delete: if isOwner()
           || (isSelf(uid) && (existsAfter(/databases/$(database)/documents/users/$(lib)/books/$(id))
                               || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(uid)/wishlist/$(id))
                               || movedToCircle(id)));
       }
       match /people/{uid}/privatePhotos/{id} {
-        allow read, create, update: if isSelf(uid);
+        allow read: if isSelf(uid) || (isOwner() && removedUid(uid));
+        allow create, update: if isSelf(uid);
         allow delete: if isSelf(uid) || isOwner();
       }
       match /people/{uid}/privateBin/{id} {
@@ -152,17 +168,31 @@ service cloud.firestore {
         allow create, update: if isSelf(uid);
         allow delete: if isSelf(uid) || isOwner();
       }
-      // 家人名冊：大家都能看；每個人只能寫自己那一筆
+      // 家人名冊：大家都能看；每個人只能寫自己那一筆；管理者移出家人時會做記號
       match /directory/{uid} {
         allow read: if canRead();
-        allow write: if isSelf(uid);
+        allow write: if isSelf(uid) || isOwner();
+      }
+      // 要還給某人的書（被請出小圈圈、小圈圈解散）：本人和送出的人看得到；30 天沒領，管理者也看得到，會放回家裡的書
+      match /returns/{id} {
+        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
+          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
+        allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
+      }
+      match /returnPhotos/{id} {
+        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
+          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
+        allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }
       match /moves/{id} {
         allow read, create, update: if canRead();
         allow delete: if isOwner();
       }
-      // 小圈圈：只有成員和被邀請的人看得到（管理者也一樣）；大家平等。
+      // 小圈圈：只有成員和被邀請的人看得到（書庫管理者也一樣）。
       //   成員：可以改名、邀請、取消邀請、自己退出（不能直接把別人加進成員）
+      //   小圈圈的管理者：還可以請人離開、把管理者交給圈裡的人
       //   最後一個人退出：成員變成空的（解散），裡面剩下的書（例如初心者看不到的）由管理者永久刪除
       //   被邀請的人：只能接受（把自己從 pending 移到 members）或拒絕（把自己從 pending 拿掉）
       match /circles/{cid} {
@@ -172,7 +202,13 @@ service cloud.firestore {
         allow update: if canRead() && (
           (request.auth.uid in resource.data.members
             && (request.resource.data.members == resource.data.members
-                || request.resource.data.members == resource.data.members.removeAll([request.auth.uid])))
+                || request.resource.data.members == resource.data.members.removeAll([request.auth.uid])
+                || (actsAsManager(resource.data)
+                    && request.auth.uid in request.resource.data.members
+                    && resource.data.members.toSet().hasAll(request.resource.data.members)))
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['manager'])
+                || (actsAsManager(resource.data)
+                    && (request.resource.data.members.size() == 0 || request.resource.data.manager in request.resource.data.members))))
           || (request.auth.uid in resource.data.pending && !(request.auth.uid in resource.data.members)
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'pending', 'updatedAt'])
             && request.resource.data.pending == resource.data.pending.removeAll([request.auth.uid])
@@ -188,6 +224,7 @@ service cloud.firestore {
             || (inCircle(cid) && (existsAfter(/databases/$(database)/documents/users/$(lib)/books/$(id))
                                   || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/private/$(id))
                                   || existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/wishlist/$(id))
+                                  || existsAfter(/databases/$(database)/documents/users/$(lib)/returns/$(id))
                                   || movedToCircle(id)));
         }
         match /photos/{id} {
