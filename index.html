@@ -657,7 +657,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.7.3';
+const VERSION = '0.7.4';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -5145,7 +5145,7 @@ Object.assign(V, {
     body += `<section class="group"><h2>心得</h2><div class="card"><p class="${b.review ? 'prose' : 'hint'}" style="margin:0">${b.review ? esc(b.review) : '還沒寫心得。'}</p></div></section>`;
     body += ownerLogHTML(b);
     body += `<section class="group"><h2>整理用的照片</h2><div class="card">${app.photoCache[v.id] === null ? '<p class="hint">讀取中…</p>' : photos.length ? `<div class="photos">${photos.map(p => `<button type="button" class="pthumb" data-action="view-photo" data-id="${p.id}" data-book="${b.id}"><img src="${p.data}" alt="${KIND_LABEL[p.kind] || '照片'}"><span>${KIND_LABEL[p.kind] || '照片'}</span></button>`).join('')}</div>` : '<p class="hint">沒有整理用的照片。</p>'}${(b.photoBin || []).length && canEdit() ? `<p class="hint binnote">${b.photoBin.length} 張照片在回收桶，${binLeft(b.photoBin[0].at)} 天後清除。<button type="button" class="link" data-action="bin-restore-book" data-id="${b.id}">拿回來</button></p>` : ''}
-      ${mayEditBook(b) && !isWish ? `<div class="switch-row"><span><b>資料已確認</b><span class="small muted">補完資料後打開，書就不會出現在「待補資料」裡${binOn() ? `；照片會移到回收桶，${binDays()} 天後清除` : ''}。</span></span><button type="button" class="switch" role="switch" aria-checked="${!!b.verified}" aria-label="資料已確認" data-action="toggle-verified" data-id="${b.id}"></button></div>` : ''}</div></section>`;
+      ${mayEditBook(b) ? `<div class="switch-row"><span><b>資料已確認</b><span class="small muted">補完資料後打開，書就不會出現在「待補資料」裡${binOn() ? `；有照片的話會移到回收桶，${binDays()} 天後清除` : ''}。</span></span><button type="button" class="switch" role="switch" aria-checked="${!!b.verified}" aria-label="資料已確認" data-action="toggle-verified" data-id="${b.id}"></button></div>` : ''}</div></section>`;
     if (navIds && navIds.length > 1) body += `<p class="hint navhint">左右滑動可以切換上一本、下一本</p>`;
     body += `</div>`;
     return { body, after: bindBookSwipe };
@@ -5218,7 +5218,7 @@ Object.assign(V, {
         <h2 style="margin:0">整理用的照片</h2>
         ${photos.length ? `<div class="photos">${photos.map(p => `<button type="button" class="pthumb" data-action="view-draft-photo" data-id="${p.id}"><img src="${p.data}" alt="${KIND_LABEL[p.kind] || '照片'}"><span>${KIND_LABEL[p.kind] || '照片'}${d.pin && d.pin.id === p.id ? '・釘在上方' : ''}</span></button>`).join('')}</div><p class="hint" style="margin:0">點照片可以放大、刪除，或釘在畫面上方邊看邊填。</p>` : '<p class="hint">還沒有照片。</p>'}
         <div class="slots">${['copyright', 'stamp', 'blurb'].map(k => `<button type="button" class="slot" data-action="draft-photo" data-kind="${k}">${ICON.camera}<span>拍${KIND_LABEL[k]}</span></button>`).join('')}</div>
-        ${!isWish ? `<div class="switch-row"><span><b>資料已確認</b><span class="small muted">補完資料後打開${binOn() ? `，儲存時照片會移到回收桶，${binDays()} 天後清除` : ''}。</span></span><button type="button" class="switch" role="switch" aria-checked="${!!b.verified}" aria-label="資料已確認" data-action="bk-toggle" data-f="verified"></button></div>` : ''}
+        <div class="switch-row"><span><b>資料已確認</b><span class="small muted">補完資料後打開${binOn() ? `，儲存時照片會移到回收桶（沒有照片就不用），${binDays()} 天後清除` : ''}。</span></span><button type="button" class="switch" role="switch" aria-checked="${!!b.verified}" aria-label="資料已確認" data-action="bk-toggle" data-f="verified"></button></div>
       </section>
       ${(() => { const nid = !d.isNew && d.origin === 'detail' ? neighborId(b.id, 1) : null, nb = nid && B().cache.books[nid]; return nb ? `<button type="button" class="btn soft wide savenext" data-action="save-next"><span>儲存並編輯下一本</span><small>${esc(nb.title || '書名待補')}</small></button>` : ''; })()}
       ${d.isNew ? '' : B().mine.wishlist[b.id] ? '<button type="button" class="btn danger wide" data-action="del-book">從願望清單刪除</button>' : canEdit() || B().isPrivate(b.id) || b.circle ? '<button type="button" class="btn danger wide" data-action="del-book">刪除這本書</button>' : ''}`;
