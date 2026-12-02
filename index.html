@@ -382,6 +382,8 @@ button.star{width:34px;height:34px}
 .loaninfo{display:flex;align-items:center;gap:12px}
 .loaninfo .tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .status.warn{color:var(--orange)}
+.status.bad{color:var(--danger)}
+.syncnote{display:flex;flex-direction:column;gap:8px}
 .shareinfo{margin-top:10px;font-size:13px}
 .shareinfo summary{color:var(--brown);font-weight:700;cursor:pointer}
 .shareinfo p{margin:6px 0 0;word-break:break-all;background:var(--soft);padding:8px 10px;border-radius:10px}
@@ -630,7 +632,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.6.4';
+const VERSION = '0.6.5';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -2489,7 +2491,7 @@ class LocalBackend extends LibraryBase {
 /* ---------- 資料來源：Firebase ---------- */
 // 書庫放在管理者的 users/{管理者 uid} 底下；家人用自己的 Google 帳號登入，靠 members 名單決定權限
 class FirebaseBackend extends LibraryBase {
-  constructor(cfg) { super(); this.kind = 'firebase'; this.cfg = cfg; this.unsubs = []; this.binUnsubs = {}; this.cUnsubs = {}; this.user = null; this.lib = ''; this.cIn = {}; this.cInv = {}; }
+  constructor(cfg) { super(); this.kind = 'firebase'; this.cfg = cfg; this.ldefs = {}; this.loff = {}; this.sync = {}; this.stopped = false; this.user = null; this.lib = ''; this.cIn = {}; this.cInv = {}; }
   async init() {
     const base = `https://www.gstatic.com/firebasejs/${FB_VERSION}/`;
     const [appM, authM, fsM] = await Promise.all([import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
@@ -2511,10 +2513,17 @@ class FirebaseBackend extends LibraryBase {
     }
   }
   async signOut() {
-    this.unsubs.forEach(u => u()); this.unsubs = [];
-    Object.values(this.binUnsubs).forEach(u => u()); this.binUnsubs = {};
-    Object.values(this.cUnsubs).forEach(u => u()); this.cUnsubs = {};
+    this.stopSync();
     await this.A.signOut(this.auth); this.user = null;
+  }
+  // 登出前：等還沒上傳的修改傳完（最多等 ms 毫秒）；傳不完回傳 false
+  async flushWrites(ms) {
+    try { return await Promise.race([this.F.waitForPendingWrites(this.db).then(() => true), new Promise(r => setTimeout(() => r(false), ms))]); }
+    catch (e) { return true; }
+  }
+  // 清掉這台裝置上的資料庫快取（登出、換帳號、或快取壞掉時）；別的分頁也開著吋讀時會失敗
+  async clearLocal() {
+    try { await this.F.terminate(this.db); await this.F.clearIndexedDbPersistence(this.db); return true; } catch (e) { console.warn('[吋讀] 清快取失敗', e); return false; }
   }
   dref(...p) { return this.F.doc(this.db, 'users', this.lib, ...p); }
   dcol(...p) { return this.F.collection(this.db, 'users', this.lib, ...p); }
@@ -2546,42 +2555,97 @@ class FirebaseBackend extends LibraryBase {
     this.F.setDoc(this.dref('directory', u.uid), { uid: u.uid, name: m.name || u.displayName || email }).catch(() => {});
     return this.role;
   }
-  startSync(onError) {
+  // ---- 同步：每個監聽都記下狀態（設定 › 同步狀態 看得到），失敗會自己重試 ----
+  // state：wait 等待中、cache 只有這台的快取（還沒跟伺服器確認）、ok 已同步、err 失敗
+  _listen(key, label, ref, onData, onErr) {
+    this.ldefs[key] = { label, ref, onData, onErr };
+    this._open(key);
+  }
+  _open(key) {
+    const d = this.ldefs[key]; if (!d) return;
+    const prev = this.sync[key];
+    if (this.loff[key]) { try { this.loff[key](); } catch (e) {} delete this.loff[key]; }
+    if (prev && prev.retry) clearTimeout(prev.retry);
+    const s = this.sync[key] = { key, label: d.label, state: 'wait', code: '', n: prev ? prev.n : 0, server: prev ? prev.server : '', since: Date.now(), tries: prev ? prev.tries : 0 };
+    let seen = false;
+    this.loff[key] = this.F.onSnapshot(d.ref, { includeMetadataChanges: true }, snap => {
+      if (this.sync[key] !== s) return;
+      const q = typeof snap.docChanges === 'function';
+      s.n = q ? snap.size : (snap.exists() ? 1 : 0);
+      const st = snap.metadata && snap.metadata.fromCache ? 'cache' : 'ok';
+      if (st === 'cache' && s.state === 'ok') s.since = Date.now();   // 本來同步好的又斷線：從現在開始算
+      s.state = st; s.code = '';
+      if (s.state === 'ok') { s.server = nowISO(); s.tries = 0; }
+      // 只有「已同步」這個狀態變了（資料沒變）就不用重畫
+      const changed = !seen || !q || snap.docChanges().length > 0;
+      seen = true;
+      if (changed) d.onData(snap);
+      this._syncTick();
+    }, err => {
+      if (this.sync[key] !== s) return;
+      delete this.loff[key];
+      s.state = 'err'; s.code = (err && err.code) || String((err && err.message) || err); s.tries++;
+      console.warn('[吋讀] 同步失敗', key, s.code, err);
+      if (d.onErr) d.onErr(err);
+      this._syncTick();
+      // 自己重試：5、10、20、40 秒，之後每分鐘一次（權限剛改好、額度重置、伺服器還沒收到新的小圈圈，都會自己好）
+      if (!this.stopped) s.retry = setTimeout(() => { if (this.sync[key] === s && !this.stopped) this._open(key); }, Math.min(60, 5 * 2 ** Math.min(s.tries - 1, 4)) * 1000);
+    });
+  }
+  _unlisten(key) {
+    if (this.loff[key]) { try { this.loff[key](); } catch (e) {} }
+    const s = this.sync[key]; if (s && s.retry) clearTimeout(s.retry);
+    delete this.loff[key]; delete this.ldefs[key]; delete this.sync[key];
+  }
+  stopSync() { this.stopped = true; Object.keys(this.ldefs).forEach(k => this._unlisten(k)); this._syncTick(); }
+  // 全部重新連一次（設定 › 同步狀態 › 重新同步）
+  resync() {
+    this.stopped = false;
+    Object.keys(this.ldefs).forEach(k => { if (this.sync[k]) this.sync[k].tries = 0; this._open(k); });
+    this._syncTick();
+  }
+  _syncTick() { if (this.onSync) this.onSync(); }
+  startSync() {
     const F = this.F, me = this.me.uid;
+    this.stopped = false;
+    this.queryMinor = this.minor;   // 查詢用的初心者設定：跟伺服器上的不一樣，就要重新整理
     // 初心者：限制級的書在資料庫那層就不會傳過來
     const booksRef = this.minor ? F.query(this.dcol('books'), F.where('adult', '==', false)) : this.dcol('books');
+    const LABEL = { rooms: '房間', cabinets: '書櫃', categories: '類型', books: '家裡的書', reading: '我的閱讀紀錄', wishlist: '我的願望清單', private: '我的隱私書籍' };
     const jobs = [...COLS.map(c => ['shared', c, c === 'books' ? booksRef : this.dcol(c)]), ...['reading', 'wishlist', 'private'].map(k => ['mine', k, this.dcol('people', me, k)])];
     let pending = jobs.length + 1 + (this.isAdmin ? 0 : 1);
     return new Promise(resolve => {
       const done = () => { if (--pending === 0) { this.rebuild(); resolve(); } };
+      // 第一次（不管成功或失敗）算「載入完成」；之後的更新才重畫
+      const once = () => { let first = true; return () => { if (!first) return false; first = false; done(); return true; }; };
       for (const [kind, c, ref] of jobs) {
-        let first = true;
-        this.unsubs.push(F.onSnapshot(ref, snap => {
+        const f = once();
+        this._listen(kind === 'shared' ? c : 'my-' + c, LABEL[c] || c, ref, snap => {
           const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; });
           if (kind === 'shared') this.raw[c] = m; else this.mine[c] = m;
-          if (first) { first = false; done(); } else { this.rebuild(); this._emit(); }
-        }, err => { onError(err); if (first) { first = false; done(); } }));
+          if (!f()) { this.rebuild(); this._emit(); }
+        }, () => f());
       }
-      let firstM = true;
-      this.unsubs.push(F.onSnapshot(this.dref('meta', 'settings'), d => {
+      const fm = once();
+      this._listen('meta', '設定', this.dref('meta', 'settings'), d => {
         this.meta = Object.assign(defaultMeta(), d.exists() ? d.data() : {}); this.metaExists = d.exists();
-        if (firstM) { firstM = false; done(); } else this._emit();
-      }, err => { onError(err); if (firstM) { firstM = false; done(); } }));
+        if (!fm()) this._emit();
+      }, () => fm());
       // 家人名冊、小圈圈（我在裡面的、邀請我的）
-      this.unsubs.push(F.onSnapshot(this.dcol('directory'), snap => { const m = {}; snap.forEach(d => { m[d.id] = (d.data() || {}).name || ''; }); this.directory = m; this._emit(); }, () => {}));
-      const circ = (field, store) => this.unsubs.push(F.onSnapshot(F.query(this.dcol('circles'), F.where(field, 'array-contains', me)), snap => {
+      this._listen('directory', '家人名冊', this.dcol('directory'), snap => { const m = {}; snap.forEach(d => { m[d.id] = (d.data() || {}).name || ''; }); this.directory = m; this._emit(); });
+      const circ = (field, store, label) => this._listen('circles-' + field, label, F.query(this.dcol('circles'), F.where(field, 'array-contains', me)), snap => {
         const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this[store] = m;
         this.circles = { ...this.cInv, ...this.cIn }; this._afterCircles(); this.rebuild(); this._emit();
-      }, () => {}));
-      circ('members', 'cIn'); circ('pending', 'cInv');
+      });
+      circ('members', 'cIn', '我的小圈圈'); circ('pending', 'cInv', '小圈圈邀請');
       if (this.isAdmin) {
-        this.unsubs.push(F.onSnapshot(this.dcol('members'), snap => {
+        this._listen('members', '家人名單', this.dcol('members'), snap => {
           const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), email: d.id }; }); this.members = m;
           this._watchPrivateBins(); this._emit();
-        }, () => {}));
-        this.unsubs.push(F.onSnapshot(this.dcol('circleBin'), snap => { const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this.ctombs = m; this._emit(); }, () => {}));
+        });
+        this._listen('circleBin', '小圈圈回收桶', this.dcol('circleBin'), snap => { const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this.ctombs = m; this._emit(); });
         // 解散的小圈圈：裡面還有書就列在回收桶；空的直接清掉
-        this.unsubs.push(F.onSnapshot(F.query(this.dcol('circles'), F.where('members', '==', [])), async snap => {
+        this._listen('dissolved', '解散的小圈圈', F.query(this.dcol('circles'), F.where('members', '==', [])), async snap => {
           const m = {};
           for (const d of snap.docs) {
             let n = 0; try { n = (await F.getDocs(this.dcol('circles', d.id, 'books'))).size; } catch (e) {}
@@ -2589,45 +2653,65 @@ class FirebaseBackend extends LibraryBase {
             else this.purgeCircle(d.id).catch(() => {});
           }
           this.dissolved = m; this._emit();
-        }, () => {}));
+        });
       } else {
         // 管理者改了我的權限、初心者設定，或把我移出名單，馬上生效
-        let firstR = true;
-        this.unsubs.push(F.onSnapshot(this.dref('members', this.me.email), d => {
-          const was = this.role, wasMinor = this.minor;
-          if (!d.exists()) this.role = null; else { const m = d.data(); this.role = m.role === 'editor' ? 'editor' : 'viewer'; this.minor = !!m.minor; this.me.name = m.name || this.me.name; }
-          if (firstR) { firstR = false; done(); return; }
-          if (wasMinor !== this.minor && this.role) { LS.set(`tsundoku-role-${this.lib}-${me}`, { role: this.role, minor: this.minor, name: this.me.name }); if (this.onRoleChange) this.onRoleChange(this.role, 'minor'); return; }
-          if (was !== this.role) { this.rebuild(); this._emit(); if (this.onRoleChange) this.onRoleChange(this.role); }
-        }, () => { if (firstR) { firstR = false; done(); } }));
+        const fr = once();
+        this._listen('me', '我的權限', this.dref('members', this.me.email), d => {
+          const server = !(d.metadata && d.metadata.fromCache);
+          if (!d.exists() && !server) { fr(); return; }   // 快取裡沒有不代表被移除，等伺服器
+          const was = this.role;
+          if (!d.exists()) this.role = null;
+          else { const m = d.data(); this.role = m.role === 'editor' ? 'editor' : 'viewer'; this.minor = !!m.minor; this.me.name = m.name || this.me.name; }
+          const first = fr();
+          if (this.role) LS.set(`tsundoku-role-${this.lib}-${me}`, { role: this.role, minor: this.minor, name: this.me.name });
+          // 初心者設定跟查詢用的不一樣（剛被改，或之前離線時用了舊的設定）：要重新整理，書才會對
+          if (this.role && server && this.minor !== this.queryMinor) { if (this.onRoleChange) this.onRoleChange(this.role, 'minor'); return; }
+          if (first || was === this.role) return;
+          if (!this.role) this.stopSync();
+          this.rebuild(); this._emit(); if (this.onRoleChange) this.onRoleChange(this.role);
+        }, () => fr());
       }
     });
   }
   // 我在裡面的小圈圈：各自聽它的書（初心者一樣只拿 adult == false）
   _afterCircles() {
-    if (!this.F) return;
+    if (!this.F || this.stopped) return;
     const want = new Set(Object.values(this.cIn).map(c => c.id));
-    for (const cid of Object.keys(this.cUnsubs)) if (!want.has(cid)) { this.cUnsubs[cid](); delete this.cUnsubs[cid]; delete this.cbooks[cid]; }
+    for (const key of Object.keys(this.ldefs)) {
+      if (!key.startsWith('circle:')) continue;
+      const cid = key.slice(7);
+      if (!want.has(cid)) { this._unlisten(key); delete this.cbooks[cid]; }
+      else if (this.sync[key]) this.sync[key].label = `小圈圈「${this.cIn[cid].name || ''}」`;
+    }
     for (const cid of want) {
-      if (this.cUnsubs[cid]) continue;
+      const key = 'circle:' + cid;
+      if (this.ldefs[key]) continue;
       if (!this.cbooks[cid]) this.cbooks[cid] = {};
       const col = this.dcol('circles', cid, 'books');
-      this.cUnsubs[cid] = this.F.onSnapshot(this.minor ? this.F.query(col, this.F.where('adult', '==', false)) : col, snap => {
+      // 剛建好的小圈圈伺服器可能還沒收到，失敗會自己重試
+      this._listen(key, `小圈圈「${this.cIn[cid].name || ''}」`, this.minor ? this.F.query(col, this.F.where('adult', '==', false)) : col, snap => {
         const m = {}; snap.forEach(d => { m[d.id] = { ...d.data(), id: d.id }; }); this.cbooks[cid] = m; this.rebuild(); this._emit();
-      }, () => { delete this.cUnsubs[cid]; setTimeout(() => this._afterCircles(), 3000); });   // 剛建好的小圈圈伺服器可能還沒收到，等一下再試
+      });
     }
   }
   // 管理者：看得到每個家人的隱私回收桶「有幾本」（沒有書名），才能幫忙永久刪除
   _watchPrivateBins() {
     const uids = new Set(Object.values(this.members).map(m => m.uid).filter(u => u && u !== this.me.uid));
-    for (const uid of Object.keys(this.binUnsubs)) if (!uids.has(uid)) { this.binUnsubs[uid](); delete this.binUnsubs[uid]; Object.keys(this.privTrash).forEach(k => { if (k.startsWith(uid + '/')) delete this.privTrash[k]; }); }
+    for (const key of Object.keys(this.ldefs)) {
+      if (!key.startsWith('bin:')) continue;
+      const uid = key.slice(4);
+      if (!uids.has(uid)) { this._unlisten(key); Object.keys(this.privTrash).forEach(k => { if (k.startsWith(uid + '/')) delete this.privTrash[k]; }); }
+    }
     for (const uid of uids) {
-      if (this.binUnsubs[uid]) continue;
-      this.binUnsubs[uid] = this.F.onSnapshot(this.dcol('people', uid, 'privateBin'), snap => {
+      const key = 'bin:' + uid;
+      if (this.ldefs[key]) continue;
+      const who = Object.values(this.members).find(m => m.uid === uid);
+      this._listen(key, `${(who && (who.name || who.email)) || '家人'}的隱私回收桶`, this.dcol('people', uid, 'privateBin'), snap => {
         Object.keys(this.privTrash).forEach(k => { if (k.startsWith(uid + '/')) delete this.privTrash[k]; });
         snap.forEach(d => { this.privTrash[uid + '/' + d.id] = { ...d.data(), id: d.id, uid }; });
         this._emit();
-      }, () => {});
+      });
     }
   }
   _w(p) { p.catch(e => this.onWriteError && this.onWriteError(e)); }
@@ -2852,9 +2936,181 @@ function errMsg(e) {
     'auth/network-request-failed': '網路連線失敗，請確認網路後再試一次。',
     'auth/invalid-api-key': 'apiKey 不正確，請重新貼上 Firebase 設定。',
     'auth/api-key-not-valid.-please-pass-a-valid-api-key.': 'apiKey 不正確，請重新貼上 Firebase 設定。',
-    'unavailable': '目前離線，資料會在連線後自動同步。'
+    'unavailable': '目前離線，資料會在連線後自動同步。',
+    'resource-exhausted': '今天的 Firebase 免費額度用完了，台灣時間下午 4 點左右重置。'
   };
   return map[c] || (e && e.message) || String(e);
+}
+
+/* ---------- 同步狀態與新版本提示 ---------- */
+const SYNC_CODE = {
+  'permission-denied': '被資料庫拒絕',
+  'resource-exhausted': '今天的 Firebase 免費額度用完了',
+  'failed-precondition': '資料庫還需要設定',
+  'unavailable': '連不上伺服器',
+  'unauthenticated': '登入過期',
+  'internal': '伺服器內部錯誤'
+};
+const syncCodeText = c => SYNC_CODE[c] || c || '不明原因';
+// 哪些資料沒跟伺服器同步：err 失敗、stale 等了 20 秒還只有快取
+function syncIssues() {
+  const b = B(); if (!b || b.kind !== 'firebase' || !b.sync || app.screen !== 'main') return { err: [], stale: [], all: [] };
+  const all = Object.values(b.sync), now = Date.now();
+  return { all, err: all.filter(s => s.state === 'err'), stale: all.filter(s => (s.state === 'cache' || s.state === 'wait') && now - s.since > 20000) };
+}
+function syncSummaryText() {
+  if (navigator.onLine === false) return '離線中，顯示的是這台裝置上次同步的資料';
+  const { all, err, stale } = syncIssues();
+  if (err.length) return `${err.length} 項同步失敗`;
+  if (stale.length) return '還沒連上資料庫';
+  if (all.some(s => s.state !== 'ok')) return '同步中…';
+  return '全部已同步';
+}
+function syncNoteHTML() {
+  let h = '';
+  if (app.update) h += `<div class="banner warn"><p>吋讀有新版本 ${esc(app.update)}（這台是 ${VERSION}），更新後資料才會對。</p><button type="button" class="btn small primary" data-action="app-update">更新</button></div>`;
+  if (navigator.onLine === false) return h + `<div class="banner"><p>離線中：畫面是這台裝置上次同步的資料，連上網路後會自己更新。</p></div>`;
+  const { err, stale } = syncIssues();
+  if (err.length) {
+    const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
+    h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  return h;
+}
+// 只換提示那一塊，不整頁重畫
+function updateSyncNote() {
+  if (app.screen !== 'main') return;
+  const sum = document.getElementById('sync-sum'); if (sum) sum.textContent = syncSummaryText();
+  const page = document.querySelector('#main > .page'); if (!page) return;
+  const html = syncNoteHTML();
+  let el = document.getElementById('syncnote');
+  if (!html) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'syncnote'; el.className = 'syncnote'; page.prepend(el); }
+  if (el.dataset.h !== html) { el.innerHTML = html; el.dataset.h = html; }
+}
+let syncNoteTimer = 0;
+function scheduleSyncNote() { if (!syncNoteTimer) syncNoteTimer = setTimeout(() => { syncNoteTimer = 0; updateSyncNote(); }, 150); }
+setInterval(updateSyncNote, 5000);
+window.addEventListener('online', updateSyncNote);
+window.addEventListener('offline', updateSyncNote);
+
+const hhmmss = iso => { if (!iso) return ''; const d = new Date(iso); return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':'); };
+const SYNC_STATE = { ok: '已同步', cache: '只有快取', wait: '等待中', err: '失敗' };
+function syncRowsHTML() {
+  const { all } = syncIssues();
+  if (!all.length) return '<p class="hint" style="padding:14px;margin:0">還沒有開始同步。</p>';
+  return all.map(s => {
+    const sub = s.state === 'err' ? `${syncCodeText(s.code)}${SYNC_CODE[s.code] ? `（${s.code}）` : ''}・試了 ${s.tries} 次${s.server ? `・上次同步 ${hhmmss(s.server)}` : ''}`
+      : `${nfmt(s.n)} 筆${s.server ? `・上次同步 ${hhmmss(s.server)}` : '・還沒跟伺服器同步過'}`;
+    return `<div class="row"><span class="tx"><b>${esc(s.label)}</b><span${s.state === 'err' ? ' style="color:var(--danger)"' : ''}>${esc(sub)}</span></span><span class="status${s.state === 'ok' ? '' : s.state === 'err' ? ' bad' : ' demo'}">${SYNC_STATE[s.state]}</span></div>`;
+  }).join('');
+}
+async function syncReport() {
+  const b = B(), { all } = syncIssues();
+  let sw = '沒有';
+  try { const keys = await caches.keys(); sw = keys.filter(k => k.startsWith('tsundoku-shell-')).join(', ') || '沒有'; } catch (e) {}
+  const standalone = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone ? '是' : '否';
+  const lines = [
+    `吋讀同步狀態 ${new Date().toLocaleString('zh-TW', { hour12: false })}`,
+    `版本 ${VERSION}（網路上最新：${app.remoteVersion || '還沒檢查'}）・SW 快取 ${sw}`,
+    `帳號 ${b.me.email}・${ROLE_LABEL[b.role] || b.role || '沒有權限'}・初心者 ${b.minor ? '是' : '否'}${b.minor !== b.queryMinor ? `（查詢用的是 ${b.queryMinor ? '是' : '否'}）` : ''}`,
+    `書庫 ${String(b.lib).slice(0, 8)}…・我 ${String(b.me.uid).slice(0, 8)}…・${b.lib === b.me.uid ? '自己的書庫' : '加入別人的書庫'}`,
+    `網路 ${navigator.onLine === false ? '離線' : '在線'}・裝到主畫面 ${standalone}・${navigator.userAgent}`,
+    `書 ${nfmt(Object.keys(b.raw.books || {}).length)} 本（共用）・小圈圈 ${b.myCircles().length} 個・邀請 ${b.myInvites().length} 個`,
+    '—',
+    ...all.map(s => `${s.label}：${SYNC_STATE[s.state]}${s.state === 'err' ? ` ${s.code}・試了 ${s.tries} 次` : ''}・${s.n} 筆・上次同步 ${s.server ? hhmmss(s.server) : '從來沒有'}`)
+  ];
+  return lines.join('\n');
+}
+function syncDialog() {
+  const b = B();
+  const body = `<p class="hint" style="margin:0 0 10px">每一項資料都會即時跟資料庫同步。「只有快取」代表還沒跟伺服器確認過，畫面上可能是舊的。</p>
+    <div class="list picklist" id="sync-rows">${syncRowsHTML()}</div>
+    <p class="hint" id="sync-hint" style="margin:10px 2px 0"></p>
+    <div class="grid2" style="margin-top:10px"><button type="button" class="btn" data-sync="retry">重新同步</button><button type="button" class="btn" data-sync="copy">複製給 Claude</button></div>
+    <button type="button" class="btn ghost wide" data-sync="clear" style="margin-top:8px">清掉這台裝置的暫存資料，重新下載</button>`;
+  return dialog({
+    title: '同步狀態', body, sheet: true, focus: false, actions: [{ label: '關閉', kind: 'primary' }],
+    onOpen(el) {
+      const hint = () => {
+        const { err } = syncIssues(), denied = err.some(s => s.code === 'permission-denied'), quota = err.some(s => s.code === 'resource-exhausted');
+        const t = quota ? 'Firebase 免費方案每天讀取的量有上限，台灣時間下午 4 點左右重置；重置後會自己恢復。'
+          : denied ? (b.isAdmin ? '被拒絕通常是資料庫規則不是最新版：到「家人與權限 › 更新資料庫規則」複製貼到 Firebase 再發布。' : '被拒絕通常是資料庫規則不是最新版，或你的權限剛被改過：請管理者到「家人與權限 › 更新資料庫規則」更新一次。')
+          : '';
+        const h = el.querySelector('#sync-hint'); h.textContent = t; h.hidden = !t;
+      };
+      hint();
+      const tick = setInterval(() => {
+        if (!el.isConnected) { clearInterval(tick); return; }
+        const rows = el.querySelector('#sync-rows'), html = syncRowsHTML();
+        if (rows.dataset.h !== html) { rows.innerHTML = html; rows.dataset.h = html; }
+        hint();
+      }, 1000);
+      el.addEventListener('click', async ev => {
+        const btn = ev.target.closest('[data-sync]'); if (!btn) return;
+        const k = btn.dataset.sync;
+        if (k === 'retry') { b.resync(); checkUpdate(true); toast('重新連線中…'); }
+        if (k === 'copy') { const t = await syncReport(); navigator.clipboard.writeText(t).then(() => toast('已複製，貼給 Claude 就可以')).catch(() => infoBox('複製這段文字', `<textarea class="mono" readonly style="width:100%;min-height:220px;font-size:12px">${esc(t)}</textarea>`)); }
+        if (k === 'clear') {
+          if (!(await confirmBox('清掉暫存資料？', '這台裝置上暫存的書庫資料會清掉，再從資料庫重新下載一次（書很多的話會花一點時間和流量）。資料庫裡的資料不會受影響。', '清掉重新下載'))) return;
+          if (!(await b.flushWrites(4000)) && !(await confirmBox('還有修改沒上傳', '這台裝置有修改還沒傳到資料庫（可能離線中）。現在清掉，這些修改會不見。', '還是清掉', true))) return;
+          app.screen = 'loading'; app.loadingMsg = '正在清掉暫存資料…'; closeAllDialogs(); render();
+          b.stopSync();
+          const ok = await b.clearLocal();
+          if (!ok) LS.set('tsundoku-clear-failed', 1);
+          location.reload();
+        }
+      });
+    }
+  });
+}
+function closeAllDialogs() { openDialogs.slice().forEach(d => d.close(null)); }
+
+// 登出、換帳號：等修改傳完，清掉這台的暫存資料，再整個重新載入（下一個人不會看到上一個人的資料）
+async function signOutClean() {
+  const b = B();
+  if (b.kind === 'firebase' && b.user && !(await b.flushWrites(4000))) {
+    if (!(await confirmBox('還有修改沒上傳', '這台裝置有修改還沒傳到資料庫（可能離線中）。現在登出，這些修改會不見。', '還是登出', true))) return;
+  }
+  app.screen = 'loading'; app.loadingMsg = '正在登出…'; render();
+  try { await b.signOut(); } catch (e) {}
+  if (b.kind === 'firebase') await b.clearLocal();
+  location.reload();
+}
+
+// 新版本：網路上的 index.html 版本比較新，就提示更新（手機上 App 常常開著好幾天都沒重新載入）
+const verNum = v => String(v || '').split('.').map(n => +n || 0);
+const newerVer = (a, b) => { const x = verNum(a), y = verNum(b); for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+async function remoteVersion() {
+  const ac = new AbortController();
+  const r = await fetch('./index.html?v=' + Date.now(), { cache: 'no-store', signal: ac.signal });
+  if (!r.ok) return '';
+  // 版本寫在檔案前面，讀到就停，不用下載整個檔案
+  if (!r.body || !r.body.getReader) { const m = (await r.text()).match(/const VERSION = '([\d.]+)'/); return m ? m[1] : ''; }
+  const rd = r.body.getReader(), dec = new TextDecoder(); let t = '';
+  try {
+    while (t.length < 300000) {
+      const { value, done } = await rd.read(); if (done) break;
+      t += dec.decode(value, { stream: true });
+      const m = t.match(/const VERSION = '([\d.]+)'/); if (m) return m[1];
+    }
+  } finally { try { ac.abort(); } catch (e) {} }
+  return '';
+}
+let lastUpdateCheck = 0;
+async function checkUpdate(force) {
+  if (app.inFrame || !/^https?:$/.test(location.protocol)) return;
+  if (!force && Date.now() - lastUpdateCheck < 30 * 60e3) return;
+  lastUpdateCheck = Date.now();
+  try { const v = await remoteVersion(); if (v) { app.remoteVersion = v; app.update = newerVer(v, VERSION) ? v : ''; updateSyncNote(); } } catch (e) {}
+  try { const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration(); if (reg) reg.update().catch(() => {}); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && app.screen === 'main') { checkUpdate(); updateSyncNote(); } });
+async function appUpdate() {
+  saveDraftForLater();
+  app.screen = 'loading'; app.loadingMsg = '正在更新…'; render();
+  try { const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration(); if (reg) await Promise.race([reg.update(), new Promise(r => setTimeout(r, 3000))]); } catch (e) {}
+  location.reload();
 }
 
 /* ---------- 導覽 ---------- */
@@ -2987,7 +3243,6 @@ function head({ title, nick = '', sub = '', back = false, actions = '', brand = 
 function bannersHTML() {
   let h = '';
   if (app.mode === 'demo') h += `<div class="banner"><p>${app.preview ? '預覽中' : '示範模式'}：畫面上是範例資料，只存在這台裝置的瀏覽器裡。</p><button type="button" class="link" data-action="tab" data-tab="settings">資料設定</button></div>`;
-  if (app.syncError) h += `<div class="banner err"><p>${esc(app.syncError)}</p></div>`;
   B().myInvites().forEach(c => { h += `<div class="banner"><p>小圈圈「${esc(c.name)}」邀請你加入（${esc((c.members || []).map(personName).join('、'))}）。</p><button type="button" class="link" data-action="circle-accept" data-id="${c.id}">接受</button><button type="button" class="link" data-action="circle-decline" data-id="${c.id}">拒絕</button></div>`; });
   const st = bookStats();
   if (app.mode === 'firebase' && isAdmin() && st.owned > 0 && daysSince(B().meta.lastBackupAt) > 30) h += `<div class="banner warn"><p>${B().meta.lastBackupAt ? `上次備份是 ${daysSince(B().meta.lastBackupAt)} 天前` : '還沒有備份過'}，建議匯出一份存到雲端硬碟。</p><button type="button" class="btn small primary" data-action="export-json">立即備份</button></div>`;
@@ -3087,6 +3342,7 @@ const V = {
          ${isAdmin() ? `<button type="button" class="row" data-action="reset-demo"><span class="tx"><b>重設示範資料</b></span>${ICON.chev}</button>` : ''}`
       : `<div class="row"><span class="ic">${ICON.cloud}</span><span class="tx"><b>${lib && !isAdmin() ? `${esc(lib.owner || '家人')}的書庫` : 'Firebase 專案'}</b><span class="mono">${esc(b.cfg.projectId)}</span></span><span class="status">${navigator.onLine === false ? '離線中' : '已連線'}</span></div>
          <div class="row"><span class="ic">${ICON.user}</span><span class="tx"><b>${esc(b.me.name || '登入帳號')}</b><span>${esc(b.user && b.user.email)}</span></span>${roleChip}<button type="button" class="btn small soft" data-action="sign-out">登出</button></div>
+         <button type="button" class="row" data-action="sync-status"><span class="ic">${ICON.cloud}</span><span class="tx"><b>同步狀態</b><span id="sync-sum">${esc(syncSummaryText())}</span></span>${ICON.chev}</button>
          <button type="button" class="row" data-action="change-config"><span class="tx"><b>更換 Firebase 設定</b></span>${ICON.chev}</button>`;
     const minorNote = isMinorMe() ? `<p class="hint" style="margin:8px 6px 0"><span class="sprout">${ICON.sprout}</span>你是初心者：限制級的書不會出現。</p>` : '';
     const roleNote = minorNote + (role === 'viewer' ? '<p class="hint" style="margin:8px 6px 0">你是「只能檢視」：可以看所有的書，記自己的閱讀狀態、評分、心得和願望清單；不能新增、修改或刪除家裡的書。</p>'
@@ -3185,6 +3441,7 @@ function render() {
     (out.noTabs ? '' : `<nav class="tabbar" aria-label="主選單">${tab('shelf', '書架', ICON.shelf)}${tab('books', '書籍', ICON.books)}${tab('scan', '掃描', ICON.scan, true)}${tab('stats', '統計', ICON.stats)}${tab('settings', '設定', ICON.gear)}</nav>`);
   $('#main').scrollTop = st;
   app.lastKey = viewKey(v);
+  updateSyncNote();
   if (out.after) out.after();
 }
 
@@ -6206,6 +6463,10 @@ async function offerHantFix() {
   if (r.ids && r.ids.length) toast(`已把 ${r.ids.length} 本改成正體中文`);
 }
 async function afterEnterMain() {
+  if (app.mode === 'firebase') {
+    checkUpdate(true);
+    if (LS.get('tsundoku-clear-failed')) { LS.del('tsundoku-clear-failed'); toast('暫存資料沒有清掉：如果別的分頁也開著吋讀，請先關掉再試一次', 'err'); }
+  }
   setTimeout(() => { try { if (isAdmin() || Object.values(B().cache.books).some(b => b.private)) purgeBin(); } catch (e) {} }, 3000);
   const share = new URLSearchParams(location.search).get('share');
   if (share !== null) { try { history.replaceState({ tsundoku: true }, '', location.pathname); } catch (e) {} }
@@ -6552,7 +6813,8 @@ async function afterLogin() {
     if (!role) { app.noMemberKind = 'removed'; app.screen = 'nomember'; render(); return; }
     toast(`你的權限改成「${ROLE_LABEL[role]}」`); if (app.screen === 'main') { if (cur() && cur().name === 'bookEdit') popLevels(1); else render(); }
   };
-  await B().startSync(e => { app.syncError = errMsg(e); toast(app.syncError, 'err'); });
+  B().onSync = scheduleSyncNote;
+  await B().startSync();
   if (B().isAdmin && B().metaExists === false) B().putMeta({ owners: B().meta.owners || [] });   // 設定要先存在，家人才能更新出版商清單
   if (B().isAdmin && Object.values(B().raw.books).some(isLegacyBook)) {
     app.loadingMsg = '正在把資料升級成家人共用格式…'; render();
@@ -6639,9 +6901,11 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'sign-out':
-      if (await confirmBox('登出？', '登出後要再用 Google 帳號登入才能看到資料。', '登出')) { await B().signOut(); app.screen = 'login'; render(); }
+      if (await confirmBox('登出？', '登出後要再用 Google 帳號登入才能看到資料；這台裝置上暫存的書庫資料也會一起清掉。', '登出')) await signOutClean();
       break;
-    case 'switch-account': try { await B().signOut(); } catch (err) {} app.loginError = ''; app.screen = 'login'; render(); break;
+    case 'switch-account': app.loginError = ''; await signOutClean(); break;
+    case 'sync-status': syncDialog(); break;
+    case 'app-update': appUpdate(); break;
     case 'change-config':
       if (await confirmBox('更換 Firebase 設定？', '這台裝置會忘記目前的 Firebase 設定，資料仍然留在 Firebase 裡。', '更換')) { LS.del('tsundoku-firebase-config'); LS.del('tsundoku-mode'); LS.del(LIB_KEY); location.reload(); }
       break;

@@ -1,5 +1,5 @@
 // 吋讀 Tsundoku service worker：讓網站可以安裝到手機，並在離線時打開
-const CACHE = 'tsundoku-shell-0.6.4';
+const CACHE = 'tsundoku-shell-0.6.5';
 const SHARE = 'tsundoku-share';
 const RUNTIME = 'tsundoku-runtime';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './logo-mark.png', './favicon-64.png', './apple-touch-icon.png', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
@@ -102,13 +102,19 @@ self.addEventListener('fetch', e => {
       );
       return;
     }
-    // 網頁本身：先上網拿最新版，離線時用快取
+    // 網頁本身：先上網拿最新版，離線時用快取。
+    // GitHub Pages 會讓瀏覽器暫存網頁 10 分鐘，所以每次都跟伺服器確認一下（沒改過只會回一個很小的「沒變」）
     if (req.mode === 'navigate') {
-      e.respondWith(
-        fetch(req)
-          .then(res => { const copy = res.clone(); caches.open(CACHE).then(c => c.put('./index.html', copy)); return res; })
-          .catch(() => caches.match('./index.html'))
-      );
+      e.respondWith((async () => {
+        try {
+          let res = await fetch(new Request(req.url, { cache: 'no-cache', credentials: 'same-origin', redirect: 'manual' }));
+          if (res.type === 'opaqueredirect') res = await fetch(req);
+          if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put('./index.html', copy)); }
+          return res;
+        } catch (err) {
+          return (await caches.match('./index.html')) || Response.error();
+        }
+      })());
       return;
     }
     // 圖示等檔案：先用快取
