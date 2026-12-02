@@ -167,6 +167,11 @@ button.row:hover{background:var(--bg)}
 .row .tx{flex:1;min-width:0;display:flex;flex-direction:column}
 .row .tx b{font-size:15px}
 .row .tx span{font-size:12px;color:var(--wood);word-break:break-all}
+.row .tx span.btags{color:#e8730c;font-weight:600}
+.tagsug{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.tagsug:empty{display:none}
+.tagsug button{font:inherit;font-size:13px;border:1px solid #f3c39a;background:#fff4ea;color:#c45f08;border-radius:999px;padding:4px 10px}
+.tagsug button mark{background:none;color:inherit;font-weight:800}
 .row .mono{font-family:ui-monospace,Menlo,monospace}
 .status{display:flex;align-items:center;gap:5px;flex:none;font-size:12px;font-weight:700;color:var(--ok)}
 .status::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
@@ -657,7 +662,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.7.4';
+const VERSION = '0.7.5';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -3782,7 +3787,7 @@ const V = {
     if (isListCab(c)) {
       const list = shelfSort(Object.values(B().cache.books).filter(b => b.ownership !== 'wishlist' && b.location && b.location.cabinetId === c.id));
       body += `<div class="chips" style="padding:0 4px"><span class="chip code">${esc(room.name)}-${c.code}</span><span class="chip">沒有格子</span><span class="chip">${nfmt(n)} 本</span>${p ? `<span class="chip">${p} 本待補</span>` : ''}</div>`;
-      body += list.length ? `<div class="list booklist2" style="margin-top:12px">${list.map(b => `<button type="button" class="row brow" data-action="open-book" data-id="${b.id}"><span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx"><b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || '作者待補')}</span></span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.owner ? `<span class="chip">${esc(b.owner)}</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>`
+      body += list.length ? `<div class="list booklist2" style="margin-top:12px">${list.map(b => `<button type="button" class="row brow" data-action="open-book" data-id="${b.id}"><span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx">${tagLine(b)}<b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || '作者待補')}</span></span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.owner ? `<span class="chip">${esc(b.owner)}</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>`
         : emptyHTML('這個書櫃還沒有書', '登記書的時候選這個書櫃就好，不用選格子。');
       return { body };
     }
@@ -5040,17 +5045,52 @@ function scanSheetHTML() {
     <div class="grid2"><button type="button" class="btn" data-action="scan-photo">${ICON.camera}拍條碼照片</button><button type="button" class="btn" data-action="scan-manual">手動輸入</button></div>`;
 }
 
+/* ---------- 標籤輸入：列出以前用過的標籤 ---------- */
+// 游標前面那一段（# 後面、還沒打完的字）拿去比對；還沒打字就列最常用的
+function tagToken(el) {
+  const pos = el.selectionStart == null ? el.value.length : el.selectionStart, before = el.value.slice(0, pos);
+  const tok = before.match(/[^#\s,，]*$/)[0];
+  return { tok, start: pos - tok.length, end: pos };
+}
+function tagSuggest(el) {
+  const box = $('#tag-sug'); if (!box) return;
+  if (document.activeElement !== el) { box.innerHTML = ''; return; }
+  const { tok, start } = tagToken(el), q = tok.toLowerCase();
+  const have = new Set((el.value.slice(0, start) + ' ' + el.value.slice(start + tok.length)).split(/[#\s,，]+/).map(t => t.trim()).filter(Boolean));
+  const m = tally(Object.values(B().cache.books), b => b.tags || []);
+  const list = Object.keys(m).filter(t => (!q || (t.toLowerCase().includes(q) && t !== tok)) && !have.has(t))
+    .sort((x, y) => (q ? y.toLowerCase().startsWith(q) - x.toLowerCase().startsWith(q) : 0) || (m[y] - m[x]) || zhColl.compare(x, y)).slice(0, 20);
+  const hi = t => { if (!q) return esc(t); const i = t.toLowerCase().indexOf(q); return esc(t.slice(0, i)) + '<mark>' + esc(t.slice(i, i + q.length)) + '</mark>' + esc(t.slice(i + q.length)); };
+  box.innerHTML = list.map(t => `<button type="button" data-tag="${esc(t)}">#${hi(t)}</button>`).join('');
+}
+function tagPick(tag) {
+  const el = document.querySelector('[data-field="tagsText"]'); if (!el) return;
+  const { start, end } = tagToken(el), v = el.value, hash = v[start - 1] === '#' ? '' : '#';
+  const lead = start > 0 && !/[#\s,，]/.test(v[start - 1]) ? ' ' : '';
+  const ins = lead + hash + tag + ' ', rest = v.slice(end).replace(/^[^#\s,，]*/, '').replace(/^\s+/, '');
+  el.value = v.slice(0, start) + ins + rest;
+  const caret = start + ins.length; el.focus(); el.setSelectionRange(caret, caret);
+  setDraftField(el); tagSuggest(el);
+}
+['pointerdown', 'mousedown'].forEach(t => document.addEventListener(t, e => { if (e.target.closest('#tag-sug button')) e.preventDefault(); }));   // 點建議時輸入框不要失去焦點
+document.addEventListener('click', e => { const t = e.target.closest('#tag-sug button'); if (t) tagPick(t.dataset.tag); });
+document.addEventListener('focusin', e => { if (e.target.dataset && e.target.dataset.field === 'tagsText') tagSuggest(e.target); });
+document.addEventListener('focusout', e => { if (e.target.dataset && e.target.dataset.field === 'tagsText') setTimeout(() => tagSuggest(e.target), 250); });   // 晚一點收，手機點建議的那一下才收得到
+
 /* ---------- 第二階段：書籍清單 ---------- */
-// 書籍頁上面那排：全部（含願望清單、借閱）/ 持有（自己的書，含借出去的；不含借入、願望清單）/ 待補 / 所有者 / 願望清單 / 借閱
-const TOP_FILTERS = ['all', 'own', 'pending', 'wish', 'loan'];
+// 書籍頁上面那排：全部（含願望清單、借閱）/ 持有（自己的書，含借出去的；不含借入、願望清單）/ 待補 / 所有者 / 願望清單 / 我的最愛 / 借閱
+const TOP_FILTERS = ['all', 'own', 'pending', 'wish', 'fav', 'loan'];
 function topFilterMatch(b, f) {
   if (f === 'all') return true;
   if (f === 'own') return (b.ownership || 'owned') === 'owned' && !b.gone;
   if (f === 'pending') return !b.verified && !b.gone;
   if (f === 'wish') return b.ownership === 'wishlist';
+  if (f === 'fav') return !!b.favorite;
   if (f === 'loan') return !!b.loan || !!b.ghost;
   return b.owner === f && !b.ghost && !b.gone;
 }
+// 清單模式：書名上面一行橘色的 #標籤
+const tagLine = b => (b.tags || []).length ? `<span class="btags">${b.tags.map(t => '#' + esc(t)).join(' ')}</span>` : '';
 // 卡片左上角的標籤：願望清單、借入、借出（逾期變紅）
 function bookTag(b, cls) {
   if (b.ghost) return `<span class="${cls} loan">已還</span>`;
@@ -5081,14 +5121,14 @@ function bookListHTML() {
   const more = list.length > shown.length ? `<button type="button" class="btn soft wide" data-action="book-more">再顯示 ${nfmt(Math.min(BOOK_PAGE, list.length - shown.length))} 本（還有 ${nfmt(list.length - shown.length)} 本）</button>` : '';
   const sel = app.sel, act = sel ? 'sel-toggle' : 'open-book', mark = b => sel ? `<span class="selmark${sel.ids.has(b.id) ? ' on' : ''}">${sel.ids.has(b.id) ? ICON.check : ''}</span>` : '', on = b => sel && sel.ids.has(b.id) ? ' selon' : '';
   if (bookView() === 'grid') return count + `<div class="bgrid">${shown.map(b => `<button type="button" class="gcell${on(b)}" data-action="${act}" data-id="${b.id}">${mark(b)}${coverThumb(b, 'gcover')}${bookTag(b, 'chip') || b.adult || !b.verified ? `<span class="gbadges">${bookTag(b, 'chip')}${adultTag(b, 'chip')}${b.verified ? '' : '<span class="chip line">待補</span>'}</span>` : ''}<span class="gt">${esc(b.title || '書名待補')}${b.volume ? ` ${esc(b.volume)}` : ''}</span></button>`).join('')}</div>` + more;
-  return count + `<div class="list booklist2">${shown.map(b => `<button type="button" class="row brow${on(b)}" data-action="${act}" data-id="${b.id}">${mark(b)}<span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx"><b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || (b.isbn ? 'ISBN ' + b.isbn : '作者待補'))}</span>${b.location ? `<span class="mono loc">${esc(locLabel(b.location))}</span>` : ''}</span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.loan && overdueDays(b.loan) > 0 ? `<span class="chip warn">逾期 ${overdueDays(b.loan)} 天</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>` + more;
+  return count + `<div class="list booklist2">${shown.map(b => `<button type="button" class="row brow${on(b)}" data-action="${act}" data-id="${b.id}">${mark(b)}<span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx">${tagLine(b)}<b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || (b.isbn ? 'ISBN ' + b.isbn : '作者待補'))}</span>${b.location ? `<span class="mono loc">${esc(locLabel(b.location))}</span>` : ''}</span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.loan && overdueDays(b.loan) > 0 ? `<span class="chip warn">逾期 ${overdueDays(b.loan)} 天</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>` + more;
 }
 
 /* ---------- 第二階段：頁面 ---------- */
 Object.assign(V, {
   books() {
     const st = bookStats(), owners = B().meta.owners || [], f = app.bookFilter || 'all';
-    const filters = [['all', '全部'], ['own', '持有'], ['pending', '待補資料'], ...owners.map(o => [o, o]), ['wish', '願望清單'], ['loan', '借閱']];
+    const filters = [['all', '全部'], ['own', '持有'], ['pending', '待補資料'], ...owners.map(o => [o, o]), ['wish', '願望清單'], ['fav', '我的最愛'], ['loan', '借閱']];
     const grid = bookView() === 'grid', sorted = JSON.stringify(bookSortLv()) !== JSON.stringify(DEFAULT_SORT);
     const tools = `<button type="button" class="icon-btn" data-action="book-view" aria-label="${grid ? '改成清單' : '改成封面牆'}">${grid ? ICON.list : ICON.grid}</button><button type="button" class="icon-btn${sorted ? ' on' : ''}" data-action="book-sort" aria-label="排序">${ICON.sort}</button>`;
     const selTool = `<button type="button" class="icon-btn" data-action="sel-start" aria-label="多選">${ICON.check}</button>`;
@@ -5211,7 +5251,7 @@ Object.assign(V, {
         <label class="field">位置補充<input type="text" data-field="locationNote" value="${esc(b.locationNote)}" placeholder="例如：第二排靠後面"></label>`}
         ${loanIn ? '' : `<div class="grid-wide"><label class="field">價格<input type="number" inputmode="decimal" data-field="price" value="${esc(b.price ?? '')}"></label><label class="field">幣別${sel('currency', CURRENCIES.map(c => [c, c]), b.currency || 'TWD')}</label></div>`}
         ${isWish || loanIn ? '' : dateField('購買日期', 'purchaseDate', b.purchaseDate)}
-        <label class="field">標籤<input type="text" data-field="tagsText" value="${esc((b.tags || []).map(t => '#' + t).join(' '))}" placeholder="#簽名本 #絕版"></label>
+        <label class="field">標籤<input type="text" data-field="tagsText" value="${esc((b.tags || []).map(t => '#' + t).join(' '))}" placeholder="#簽名本 #絕版" autocomplete="off"></label><div class="tagsug" id="tag-sug"></div>
       </section>
       ${personalCard}
       <section class="card form">
@@ -8024,7 +8064,7 @@ document.addEventListener('click', async e => {
   }
 });
 document.addEventListener('input', e => {
-  if (e.target.dataset && e.target.dataset.field) { if (e.target.tagName !== 'SELECT') setDraftField(e.target); return; }
+  if (e.target.dataset && e.target.dataset.field) { if (e.target.tagName !== 'SELECT') setDraftField(e.target); if (e.target.dataset.field === 'tagsText') tagSuggest(e.target); return; }
   if (e.target.id === 'pick-loan-person') { if (app.pick) app.pick.loanPerson = e.target.value; return; }
   if (e.target.id === 'book-q') { app.bookQuery = e.target.value; resetBookPage(); const l = $('#book-list'); if (l) l.innerHTML = bookListHTML(); return; }
   if (!app.draft) return;
