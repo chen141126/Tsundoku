@@ -175,14 +175,18 @@ service cloud.firestore {
       }
       // 要還給某人的書（被請出小圈圈、小圈圈解散）：本人和送出的人看得到；30 天沒領，管理者也看得到，會放回家裡的書
       match /returns/{id} {
-        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
-          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        // 分開寫：查詢「to == 我」或「by == 我」時，資料庫比較容易確認
+        allow read: if canRead() && resource.data.to == request.auth.uid;
+        allow read: if canRead() && resource.data.by == request.auth.uid;
+        allow read: if isOwner() && resource.data.expiresAt < request.time.toMillis();
         allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
         allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }
       match /returnPhotos/{id} {
-        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
-          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        // 分開寫：查詢「to == 我」或「by == 我」時，資料庫比較容易確認
+        allow read: if canRead() && resource.data.to == request.auth.uid;
+        allow read: if canRead() && resource.data.by == request.auth.uid;
+        allow read: if isOwner() && resource.data.expiresAt < request.time.toMillis();
         allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
         allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }

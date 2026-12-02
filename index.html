@@ -179,6 +179,17 @@ button.row:hover{background:var(--bg)}
 .orrow{gap:8px}
 .ownerreq{border:1.5px solid var(--orange)}
 .ghostcard{border:1.5px dashed #d9a387}
+.selmark{flex:none;width:24px;height:24px;border-radius:50%;border:2px solid #d9a387;display:grid;place-items:center;background:#fff;color:#fff9f6}
+.selmark.on{background:var(--brown);border-color:var(--brown)}
+.selmark svg{width:14px;height:14px}
+.gcell{position:relative}
+#book-list .brow,#book-list .gcell{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.gcell .selmark{position:absolute;top:6px;right:6px;z-index:2}
+.brow.selon,.gcell.selon{box-shadow:inset 0 0 0 2px var(--brown)}
+.selhead .mid{font-weight:800}
+.selbar .btn{box-shadow:0 6px 18px rgba(80,40,20,.18)}
+.selbar .btn:disabled{opacity:1;background:#ecdcd2;color:#9a7a68}
+.selbar{position:sticky;bottom:calc(96px + env(safe-area-inset-bottom,0px));z-index:5;padding:10px 0 4px}
 .listcab{display:grid;place-items:center;width:92px;height:84px;border-radius:14px;background:var(--soft);color:var(--brown)}
 .listcab svg{width:34px;height:34px}
 .btag.gone,.chip.gone{background:#e8e0da;color:#6d5a4e}
@@ -646,7 +657,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.7.2';
+const VERSION = '0.7.3';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -2078,7 +2089,7 @@ class LibraryBase {
   get canEdit() { return this.role === 'admin' || this.role === 'editor'; }
   get isAdmin() { return this.role === 'admin'; }
   onChange(fn) { this.listeners.add(fn); }
-  _emit() { this.listeners.forEach(f => f()); }
+  _emit() { if (this._hold) return; this.listeners.forEach(f => f()); }
   _denied() { if (this.onWriteError) this.onWriteError({ code: 'permission-denied' }); }
   _run(ops) { if (ops.length) this._batch(ops).catch(e => this.onWriteError && this.onWriteError(e)); }
   _later(fn) { fn().catch(e => this.onWriteError && this.onWriteError(e)); }
@@ -3406,7 +3417,8 @@ function syncNoteHTML() {
   const { err, stale } = syncIssues();
   if (err.length) {
     const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
-    h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+    const denied = err.some(s => s.code === 'permission-denied');   // 多半是資料庫規則還是舊版：管理者重新發布就好
+    h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。${denied ? (isAdmin() ? '多半是資料庫規則還沒更新，請重新發布規則。' : '多半是資料庫規則還沒更新，請管理者到「設定 › 家人與權限」更新資料庫規則。') : ''}</p>${denied && isAdmin() ? '<button type="button" class="btn small primary" data-action="rules-copy">更新規則</button>' : ''}<button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   const bk0 = B(), rets = bk0 && bk0.myReturns ? bk0.myReturns() : [];
   if (rets.length) { const nb = rets.filter(r => r.kind === 'book').length; h += `<div class="banner warn"><p>${esc(returnsWhy(rets))}${nb ? `，有 ${nb} 本你的書要決定放哪` : ''}。</p><button type="button" class="btn small primary" data-action="returns">${nb ? '處理' : '知道了'}</button></div>`; }
@@ -3628,7 +3640,7 @@ window.addEventListener('popstate', async () => {
 function switchTab(t) {
   if (cur() && cur().name === 'editor' && edDirty()) { toast('請先儲存或放棄書櫃的修改', 'err'); return; }
   if (t === 'scan' && app.tab !== 'scan') app.prevTab = app.tab;
-  app.draft = null; app.tab = t;
+  app.draft = null; app.tab = t; app.sel = null;
   app.stack = [{ name: t === 'shelf' ? 'rooms' : t }];
   render();
 }
@@ -4137,6 +4149,200 @@ function openMovePicker(ids, cab) {
   app.pick = { target: 'move', ids, roomId: cab.roomId, cabinetId: cab.id, key: null, depth: 1, owner: '' };
   go({ name: 'picker', target: 'move' });
 }
+
+/* ---------- 書籍頁多選、批次修改（0.7.3） ---------- */
+function selStart(id) { app.sel = { ids: new Set(id ? [id] : []) }; render(); }
+function selEnd() { app.sel = null; render(); }
+function selBooks() { const bk = B(); return app.sel ? [...app.sel.ids].map(id => bk.cache.books[id]).filter(Boolean) : []; }
+function selRefresh() {   // 只換清單和底下的按鈕，不整頁重畫
+  if (!app.sel) return;
+  const l = $('#book-list'); if (l) l.innerHTML = bookListHTML();
+  const n = app.sel.ids.size, t = $('#sel-count'); if (t) t.textContent = `已選 ${n} 本`;
+  const btn = $('#sel-go'); if (btn) { btn.disabled = !n; btn.textContent = n ? `批次修改（${n}）` : '點書來選取'; }
+}
+// 很多本一起改：中間不要一直重畫，改完再畫一次
+async function batchRun(list, fn) {
+  const bk = B(); let done = 0, skip = 0;
+  bk._hold = true;
+  try { for (const b of list) { const r = await fn(b); if (r === false) skip++; else if (r !== null) done++; } }
+  finally { bk._hold = false; bk.rebuild(); bk._emit(); }
+  if (app.sel) [...app.sel.ids].forEach(id => { if (!bk.cache.books[id]) app.sel.ids.delete(id); });
+  return { done, skip };
+}
+const skipText = n => n ? `，${n} 本不能改` : '';
+async function batchActions() {
+  const list = selBooks(); if (!list.length) return;
+  const anyLoan = list.some(b => b.loan), allFav = list.every(b => b.favorite);
+  const r = await dialog({
+    title: `批次修改 ${list.length} 本`, vertical: true, sheet: true,
+    body: '<p class="hint" style="margin:0">每一本照原本的權限檢查，不能改的會跳過，最後告訴你幾本沒改。</p>',
+    actions: [
+      { label: '改位置（願望清單會變成持有）', kind: 'soft', value: 'loc' },
+      { label: '改所有者', kind: 'soft', value: 'owner' },
+      { label: '借給別人', kind: 'soft', value: 'lend' },
+      ...(anyLoan ? [{ label: '借閱的書已經歸還', kind: 'soft', value: 'return' }] : []),
+      { label: allFav ? '取消最愛' : '加到最愛', kind: 'soft', value: allFav ? 'unfav' : 'fav' },
+      { label: '誰看得到（公開／只有我／小圈圈）', kind: 'soft', value: 'vis' },
+      { label: '送出／捐贈', kind: 'soft', value: 'gone' },
+      { label: '丟進回收桶', kind: 'danger ghost', value: 'bin' },
+      { label: '取消', kind: 'ghost', value: null }
+    ]
+  });
+  if (!r) return;
+  const fns = { loc: batchLocation, owner: batchOwner, lend: batchLend, return: batchReturn, fav: () => batchFav(true), unfav: () => batchFav(false), vis: batchVisibility, gone: batchGone, bin: batchBin };
+  await fns[r](list);
+  render();
+}
+// 改位置：先選位置（選位置的畫面），選好再一起搬
+function batchLocation(list) {
+  const first = list.find(b => b.location && B().cache.cabinets[b.location.cabinetId]);
+  const cab = first ? B().cache.cabinets[first.location.cabinetId] : null, room = cab ? cab.roomId : (sortedRooms()[0] || {}).id;
+  app.pick = { target: 'move', ids: list.map(b => b.id), roomId: room || null, cabinetId: cab ? cab.id : null, key: null, depth: 1, owner: '' };
+  go({ name: 'picker', target: 'move' });
+}
+// 搬到同一個位置：願望清單變成持有；已送出的書等於拿回來；紀錄（已還）不動
+async function batchMove(ids, loc) {
+  const bk = B();
+  const res = await batchRun(ids.map(id => bk.cache.books[id]).filter(Boolean), b => {
+    if (b.ghost) return false;
+    const obj = { ...b, location: clone(loc), gone: null };
+    if (b.ownership === 'wishlist') {
+      obj.ownership = 'owned';
+      if (!canEdit()) {   // 只能檢視的人：自己的書只能放隱私（所有者要是自己）
+        obj.private = true;
+        if (!bk.isMyBook(obj)) { const mine = bk.myOwnerNames(); if (!mine.length) return false; obj.owner = mine[0]; }
+      }
+    } else if (!mayEditBook(b)) return false;
+    bk.put('books', obj);
+  });
+  toast(`已把 ${res.done} 本移到 ${locLabel(loc)}${skipText(res.skip)}`);
+}
+// 改所有者：每本照規則——直接改、送出申請、或不能改
+async function batchOwner(list) {
+  const bk = B(), owners = bk.meta.owners || [];
+  const to = await dialog({
+    title: '改成誰的？', sheet: true, focus: false,
+    body: `<div class="list pickrows">${owners.map(o => { const u = bk.ownerUid(o); return `<label class="row"><input type="radio" name="bo" value="${esc(o)}"><span class="tx"><b>${esc(o)}</b><span>${u ? `綁定 ${esc(u === bk.me.uid ? '你' : personName(u))}` : '家裡的'}</span></span></label>`; }).join('')}</div>`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '下一步', kind: 'primary', get: el => { const x = el.querySelector('input[name="bo"]:checked'); return x ? x.value : null; } }]
+  });
+  if (to == null) return;
+  const plan = list.map(b => {
+    if (b.ghost || (b.ownership !== 'wishlist' && !mayEditBook(b))) return { b, mode: 'no' };
+    const r = bk.ownerChangeRule(b, to);
+    if (r.mode === 'direct' || r.mode === 'ask') {   // 隱私只能放自己的書；別人的書不能在他不在的小圈圈
+      const loc = b.ownership === 'wishlist' ? null : b.circle ? { kind: 'circle', cid: b.circle } : b.private ? { kind: 'private' } : null;
+      if (loc && bk.ownerRuleError({ ...b, owner: to }, loc)) return { b, mode: 'no' };
+    }
+    return { b, ...r };
+  });
+  const cnt = m => plan.filter(x => x.mode === m).length, direct = cnt('direct'), ask = cnt('ask'), no = cnt('no'), from = tally(plan.filter(x => x.mode !== 'same' && x.mode !== 'no').map(x => x.b), b => b.owner || '未填');
+  if (!direct && !ask) { toast(`沒有可以改的書${no ? `（${no} 本不能改）` : ''}`, 'err'); return; }
+  const lines = Object.entries(from).map(([o, n]) => `${n} 本從「${esc(o)}」改成「${esc(to)}」`).join('<br>');
+  if (!(await dialog({ title: '改所有者？', body: `<p>${lines}</p><p class="hint">${direct ? `${direct} 本直接生效` : ''}${direct && ask ? '・' : ''}${ask ? `${ask} 本要別人同意，會送出申請` : ''}${no ? `・${no} 本不能改，會跳過` : ''}</p>`, actions: [{ label: '取消', kind: 'ghost', value: false }, { label: '確定', kind: 'primary', value: true }] }))) return;
+  const me = bk.me, at = nowISO(), undo = [];
+  await batchRun(plan.map(x => x.b), b => {
+    const x = plan.find(y => y.b === b);
+    if (x.mode === 'direct') { undo.push({ id: b.id, from: b.owner || '', to }); bk.put('books', { ...b, owner: to, ownerReq: null, ownerLog: [...(b.ownerLog || []), { from: b.owner || '', to, by: me.uid, byName: me.name || '', at }].slice(-20) }); return true; }
+    if (x.mode === 'ask') { bk.put('books', { ...b, ownerReq: { from: b.owner || '', to, by: me.uid, byName: me.name || '', at } }); return true; }
+    return null;
+  });
+  const msg = `${direct ? `改好 ${direct} 本` : ''}${direct && ask ? '，' : ''}${ask ? `${ask} 本送出申請` : ''}${skipText(no)}`;
+  if (undo.length) toast(msg, '', { label: '復原', fn: async () => { await batchRun(undo.map(u => bk.cache.books[u.id]).filter(Boolean), b => { const u = undo.find(y => y.id === b.id); if ((b.owner || '') !== u.to) return null; bk.put('books', { ...b, owner: u.from, ownerLog: [...(b.ownerLog || []), { from: u.to, to: u.from, by: me.uid, byName: me.name || '', at: nowISO(), undo: true }].slice(-20) }); }); toast('已復原'); render(); } });
+  else toast(msg);
+}
+// 借給同一個人
+async function batchLend(list) {
+  const r = await loanDialog({ dir: 'out' }, `借給別人（${list.length} 本）`); if (!r) return;
+  const res = await batchRun(list, b => {
+    if (b.ghost || b.gone || b.loan || b.ownership !== 'owned' || !mayEditBook(b)) return false;
+    B().put('books', { ...b, loan: r });
+  });
+  toast(`已記下借出 ${res.done} 本${skipText(res.skip)}`);
+}
+// 歸還：借出的直接記進紀錄；借入的一起問一次要怎麼處理
+async function batchReturn(list) {
+  const withLoan = list.filter(b => b.loan && mayEditBook(b)), ins = withLoan.filter(b => b.loan.dir === 'in');
+  let inAct = null;
+  if (ins.length) {
+    inAct = await dialog({ title: `${ins.length} 本借來的書還回去了`, body: '<p>這些借來的書還回去之後，要怎麼處理？</p>', vertical: true,
+      actions: [{ label: '改成願望清單（想自己買一本）', kind: 'primary', value: 'wish' }, { label: '從書單刪除', kind: 'danger', value: 'del' }, { label: '借來的先不處理', kind: 'soft', value: 'skip' }, { label: '取消', kind: 'ghost', value: null }] });
+    if (!inAct) return;
+  }
+  const today = todayStr();
+  const res = await batchRun(list, b => {
+    if (!b.loan || !mayEditBook(b)) return false;
+    const hist = [...(b.loanHistory || []), { ...b.loan, returned: today }];
+    if (b.loan.dir !== 'in') { B().put('books', { ...b, loan: null, loanHistory: hist }); return true; }
+    if (inAct === 'wish') { B().put('books', { ...b, loan: null, loanHistory: hist, ownership: 'wishlist', location: null }); return true; }
+    if (inAct === 'del') { B().remove('books', b.id); return true; }
+    return null;
+  });
+  toast(`已歸還 ${res.done} 本${skipText(res.skip)}`);
+}
+// 最愛（自己的，只能檢視的家人也能用）
+async function batchFav(on) {
+  const res = await batchRun(selBooks(), b => { if (!!b.favorite === on) return null; B().put('books', { ...b, favorite: on }); });
+  toast(`${on ? '加到最愛' : '取消最愛'} ${res.done} 本`);
+}
+// 誰看得到：公開／只有我／小圈圈
+async function batchVisibility(list) {
+  const bk = B(), circles = bk.myCircles().sort((x, y) => zhColl.compare(x.name || '', y.name || ''));
+  const v = await dialog({
+    title: '誰看得到？', sheet: true, focus: false,
+    body: `<div class="list pickrows">${[['pub', '公開', '家人都看得到'], ['me', '只有我', '隱私只能放自己的書'], ...circles.map(c => ['c:' + c.id, `小圈圈「${c.name}」`, '只有圈裡的人看得到'])].map(([val, l, s]) => `<label class="row"><input type="radio" name="bv" value="${esc(val)}"><span class="tx"><b>${esc(l)}</b><span>${esc(s)}</span></span></label>`).join('')}</div>`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '下一步', kind: 'primary', get: el => { const x = el.querySelector('input[name="bv"]:checked'); return x ? x.value : null; } }]
+  });
+  if (!v) return;
+  const cid = v.startsWith('c:') ? v.slice(2) : null, to = cid ? { kind: 'circle', cid } : v === 'me' ? { kind: 'private' } : { kind: 'shared' };
+  const ok = b => {
+    if (b.ghost || b.ownership === 'wishlist' || !mayEditBook(b)) return false;
+    const from = bk.locOf(b.id); if (from && from.kind === to.kind && from.cid === to.cid) return null;
+    if (to.kind === 'shared' && !canEdit()) return false;
+    if (from && from.kind === 'shared' && !canEdit()) return false;
+    return !bk.ownerRuleError(b, to);
+  };
+  const go_ = list.filter(b => ok(b) === true), no = list.filter(b => ok(b) === false).length;
+  if (!go_.length) { toast(`沒有可以改的書${no ? `（${no} 本不能改）` : ''}`, 'err'); return; }
+  const where = cid ? `小圈圈「${circleName(cid)}」，只有圈裡的人看得到；其他人（包括書庫管理者）都看不到` : v === 'me' ? '只有你看得到的地方，其他人（包括書庫管理者）都看不到' : '家裡的書，家人都看得到';
+  if (!(await confirmBox(`改 ${go_.length} 本？`, `會移到${where}。${no ? `另外 ${no} 本不能改，會跳過（例如不是你的書不能鎖隱私）。` : ''}`, '確定'))) return;
+  const res = await batchRun(go_, b => { bk.put('books', { ...b, circle: cid, private: v === 'me' }); });
+  toast(`已改 ${res.done} 本${skipText(no)}`);
+}
+// 送出／捐贈
+async function batchGone(list) {
+  const r = await dialog({
+    title: `送出／捐贈 ${list.length} 本`,
+    body: `<label class="field">送給誰<input type="text" id="gone-to" list="gone-people" placeholder="例如：捐給圖書館"></label><datalist id="gone-people">${['捐贈', ...loanPeople()].map(n => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+      <label class="field">日期<input type="date" id="gone-date" value="${todayStr()}"></label><p class="hint" style="margin:8px 0 0">書會從書櫃上拿掉，不算持有；之後可以一本一本「拿回來」。</p>`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '確定', kind: 'primary', get: el => ({ to: el.querySelector('#gone-to').value.trim(), date: el.querySelector('#gone-date').value }) }]
+  });
+  if (!r) return;
+  const res = await batchRun(list, b => {
+    if (b.ghost || b.gone || b.ownership !== 'owned' || !mayEditBook(b)) return false;
+    B().put('books', { ...b, gone: { to: r.to, date: r.date, ...(b.location ? { loc: b.location } : {}) }, location: null, loan: null });
+  });
+  toast(`已記下送出 ${res.done} 本${skipText(res.skip)}`);
+}
+// 丟進回收桶
+async function batchBin(list) {
+  const okB = b => !b.ghost && (b.ownership === 'wishlist' || mayEditBook(b));
+  const n = list.filter(okB).length; if (!n) { toast('沒有可以丟的書', 'err'); return; }
+  if (!(await confirmBox(`丟進回收桶？`, `${n} 本會移到回收桶，在「設定 › 回收桶」可以還原。${list.length - n ? `另外 ${list.length - n} 本不能丟，會跳過。` : ''}願望清單裡的書會直接刪掉。`, '丟進回收桶', true))) return;
+  const res = await batchRun(list, b => { if (!okB(b)) return false; B().remove('books', b.id); });
+  toast(`已丟進回收桶 ${res.done} 本${skipText(res.skip)}`);
+}
+// 長按書：開始多選（放開的那一下不算點擊；下一次按下去就重新算，不會吃掉下一次點擊）
+let lpTimer = 0, lpFired = false, lpXY = null;
+document.addEventListener('pointerdown', e => {
+  lpFired = false; clearTimeout(lpTimer);
+  const row = e.target.closest('#book-list [data-id]'); if (!row || app.sel) return;
+  lpXY = [e.clientX, e.clientY];
+  lpTimer = setTimeout(() => { lpFired = true; selStart(row.dataset.id); try { navigator.vibrate && navigator.vibrate(30); } catch (err) {} }, 520);
+}, true);
+document.addEventListener('pointermove', e => { if (lpXY && Math.hypot(e.clientX - lpXY[0], e.clientY - lpXY[1]) > 10) clearTimeout(lpTimer); });
+['pointerup', 'pointercancel'].forEach(t => document.addEventListener(t, () => clearTimeout(lpTimer)));
+document.addEventListener('contextmenu', e => { if (e.target.closest('#book-list [data-id]')) e.preventDefault(); });
+document.addEventListener('click', e => { if (lpFired) { lpFired = false; e.stopPropagation(); e.preventDefault(); } }, true);
 
 /* ---------- 詳細頁：左右切換上下本 ---------- */
 function bookNavIds(id) {
@@ -4873,8 +5079,9 @@ function bookListHTML() {
   if (!list.length) return emptyHTML(q ? '找不到符合的書' : '這裡還沒有書', q ? '你的書裡沒有這本。要新增的話，可以上網查書目。' : '按右上角的「新增」，或用中間的掃描鈕開始登記。') + (q ? `<button type="button" class="btn soft wide" data-action="web-search">${ICON.search}上網搜尋「${esc(q)}」</button>` : '');
   const count = `<p class="small muted countline">${nfmt(list.length)} 本${filtered ? '<button type="button" class="link" data-action="clear-book-filters">清除類型和篩選</button>' : ''}</p>`;
   const more = list.length > shown.length ? `<button type="button" class="btn soft wide" data-action="book-more">再顯示 ${nfmt(Math.min(BOOK_PAGE, list.length - shown.length))} 本（還有 ${nfmt(list.length - shown.length)} 本）</button>` : '';
-  if (bookView() === 'grid') return count + `<div class="bgrid">${shown.map(b => `<button type="button" class="gcell" data-action="open-book" data-id="${b.id}">${coverThumb(b, 'gcover')}${bookTag(b, 'chip') || b.adult || !b.verified ? `<span class="gbadges">${bookTag(b, 'chip')}${adultTag(b, 'chip')}${b.verified ? '' : '<span class="chip line">待補</span>'}</span>` : ''}<span class="gt">${esc(b.title || '書名待補')}${b.volume ? ` ${esc(b.volume)}` : ''}</span></button>`).join('')}</div>` + more;
-  return count + `<div class="list booklist2">${shown.map(b => `<button type="button" class="row brow" data-action="open-book" data-id="${b.id}"><span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx"><b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || (b.isbn ? 'ISBN ' + b.isbn : '作者待補'))}</span>${b.location ? `<span class="mono loc">${esc(locLabel(b.location))}</span>` : ''}</span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.loan && overdueDays(b.loan) > 0 ? `<span class="chip warn">逾期 ${overdueDays(b.loan)} 天</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>` + more;
+  const sel = app.sel, act = sel ? 'sel-toggle' : 'open-book', mark = b => sel ? `<span class="selmark${sel.ids.has(b.id) ? ' on' : ''}">${sel.ids.has(b.id) ? ICON.check : ''}</span>` : '', on = b => sel && sel.ids.has(b.id) ? ' selon' : '';
+  if (bookView() === 'grid') return count + `<div class="bgrid">${shown.map(b => `<button type="button" class="gcell${on(b)}" data-action="${act}" data-id="${b.id}">${mark(b)}${coverThumb(b, 'gcover')}${bookTag(b, 'chip') || b.adult || !b.verified ? `<span class="gbadges">${bookTag(b, 'chip')}${adultTag(b, 'chip')}${b.verified ? '' : '<span class="chip line">待補</span>'}</span>` : ''}<span class="gt">${esc(b.title || '書名待補')}${b.volume ? ` ${esc(b.volume)}` : ''}</span></button>`).join('')}</div>` + more;
+  return count + `<div class="list booklist2">${shown.map(b => `<button type="button" class="row brow${on(b)}" data-action="${act}" data-id="${b.id}">${mark(b)}<span class="tw">${coverThumb(b, 'thumb')}${bookTag(b, 'btag')}${adultTag(b, 'btag')}</span><span class="tx"><b>${esc(b.title || '書名待補')}</b><span>${esc(authorsText(b) || (b.isbn ? 'ISBN ' + b.isbn : '作者待補'))}</span>${b.location ? `<span class="mono loc">${esc(locLabel(b.location))}</span>` : ''}</span><span class="chips" style="flex:none;flex-direction:column;align-items:flex-end">${b.loan && overdueDays(b.loan) > 0 ? `<span class="chip warn">逾期 ${overdueDays(b.loan)} 天</span>` : ''}${b.verified ? '' : '<span class="chip line">待補</span>'}</span></button>`).join('')}</div>` + more;
 }
 
 /* ---------- 第二階段：頁面 ---------- */
@@ -4884,13 +5091,17 @@ Object.assign(V, {
     const filters = [['all', '全部'], ['own', '持有'], ['pending', '待補資料'], ...owners.map(o => [o, o]), ['wish', '願望清單'], ['loan', '借閱']];
     const grid = bookView() === 'grid', sorted = JSON.stringify(bookSortLv()) !== JSON.stringify(DEFAULT_SORT);
     const tools = `<button type="button" class="icon-btn" data-action="book-view" aria-label="${grid ? '改成清單' : '改成封面牆'}">${grid ? ICON.list : ICON.grid}</button><button type="button" class="icon-btn${sorted ? ' on' : ''}" data-action="book-sort" aria-label="排序">${ICON.sort}</button>`;
-    let body = head({ title: '書籍', sub: `收藏 ${nfmt(st.owned)} 本 · ${nfmt(st.pending)} 本待補資料`, actions: `<button type="button" class="btn small primary" data-action="add-book">${ICON.plus}新增</button>`, tools });
+    const selTool = `<button type="button" class="icon-btn" data-action="sel-start" aria-label="多選">${ICON.check}</button>`;
+    let body = app.sel
+      ? `<header class="page-head selhead"><div class="toprow"><button type="button" class="icon-btn" data-action="sel-end" aria-label="結束多選">${ICON.close}</button><span class="mid" id="sel-count">已選 ${app.sel.ids.size} 本</span><button type="button" class="btn small soft" data-action="sel-all">全選</button></div></header>`
+      : head({ title: '書籍', sub: `收藏 ${nfmt(st.owned)} 本 · ${nfmt(st.pending)} 本待補資料`, actions: `<button type="button" class="btn small primary" data-action="add-book">${ICON.plus}新增</button>`, tools: selTool + tools });
     body += `<label class="search">${ICON.search}<span class="sr">搜尋書籍</span><input id="book-q" type="search" placeholder="書名、作者、ISBN" value="${esc(app.bookQuery || '')}"></label>`;
     body += `<div class="filters">${filters.map(([v, l]) => `<button type="button" class="fchip${f === v ? ' on' : ''}" data-action="book-filter" data-f="${esc(v)}">${esc(l)}</button>`).join('')}</div>`;
     const cat = app.bookCat && app.bookCat !== '__none' && !B().cache.categories[app.bookCat] ? '' : app.bookCat, nAdv = advCount();
     if (cat !== app.bookCat) app.bookCat = cat;
     body += `<div class="catbar"><button type="button" class="catpick${cat ? ' on' : ''}" data-action="book-cat">${ICON.shapes}<span class="lbl">類型</span><b>${esc(cat === '__none' ? '未分類' : cat ? catPath(cat) : '全部類型')}</b>${ICON.down}</button><button type="button" class="icon-btn filt${nAdv ? ' on' : ''}" data-action="book-adv" aria-label="更多篩選${nAdv ? `（已設定 ${nAdv} 項）` : ''}">${ICON.filter}${nAdv ? `<span class="badge-n">${nAdv}</span>` : ''}</button></div>`;
     body += `<div id="book-list" class="stack" style="gap:8px">${bookListHTML()}</div>`;
+    if (app.sel) body += `<div class="selbar"><button type="button" class="btn primary wide" id="sel-go" data-action="sel-actions"${app.sel.ids.size ? '' : ' disabled'}>${app.sel.ids.size ? `批次修改（${app.sel.ids.size}）` : '點書來選取'}</button></div>`;
     return { body };
   },
   scan() {
@@ -5252,11 +5463,7 @@ async function moreAction(a, el) {
       const cab = B().cache.cabinets[p.cabinetId]; if (!cab || !p.key) return;
       const [r, c] = splitKey(p.key), loc = { cabinetId: cab.id, r, c, depth: p.depth };
       if (p.target === 'session') { app.session = { location: loc, owner: p.owner || '', mode: 'shelf', loan: loanSet() }; saveSession(); retargetScanDraft(); toast('已設定：' + locLabel(loc)); }
-      else if (p.target === 'move') {
-        let n = 0;
-        (p.ids || []).forEach(id => { const b = B().cache.books[id]; if (b) { B().put('books', { ...b, location: clone(loc) }); n++; } });
-        toast(`已把 ${n} 本移到 ${locLabel(loc)}`);
-      }
+      else if (p.target === 'move') { popLevels(1); await batchMove(p.ids || [], loc); break; }
       else if (app.bookDraft) app.bookDraft.book.location = loc;
       popLevels(1); break;
     }
@@ -7555,14 +7762,18 @@ service cloud.firestore {
       }
       // 要還給某人的書（被請出小圈圈、小圈圈解散）：本人和送出的人看得到；30 天沒領，管理者也看得到，會放回家裡的書
       match /returns/{id} {
-        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
-          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        // 分開寫：查詢「to == 我」或「by == 我」時，資料庫比較容易確認
+        allow read: if canRead() && resource.data.to == request.auth.uid;
+        allow read: if canRead() && resource.data.by == request.auth.uid;
+        allow read: if isOwner() && resource.data.expiresAt < request.time.toMillis();
         allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
         allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }
       match /returnPhotos/{id} {
-        allow read: if (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid))
-          || (isOwner() && resource.data.expiresAt < request.time.toMillis());
+        // 分開寫：查詢「to == 我」或「by == 我」時，資料庫比較容易確認
+        allow read: if canRead() && resource.data.to == request.auth.uid;
+        allow read: if canRead() && resource.data.by == request.auth.uid;
+        allow read: if isOwner() && resource.data.expiresAt < request.time.toMillis();
         allow create, update: if canRead() && request.resource.data.by == request.auth.uid;
         allow delete: if isOwner() || (canRead() && (resource.data.to == request.auth.uid || resource.data.by == request.auth.uid));
       }
@@ -7782,6 +7993,11 @@ document.addEventListener('click', async e => {
       B().removeGhost(g.id); app.bookDraft = null; toast('已刪除'); popLevels(cur().name === 'bookEdit' ? 2 : 1); break;
     }
     case 'notify-toggle': notifyToggle(); break;
+    case 'sel-start': selStart(); break;
+    case 'sel-end': selEnd(); break;
+    case 'sel-toggle': { const id = el.dataset.id; if (!app.sel) break; app.sel.ids.has(id) ? app.sel.ids.delete(id) : app.sel.ids.add(id); selRefresh(); break; }
+    case 'sel-all': { if (!app.sel) break; const ids = filteredBooks().map(b => b.id), all = ids.every(id => app.sel.ids.has(id)); ids.forEach(id => all ? app.sel.ids.delete(id) : app.sel.ids.add(id)); selRefresh(); break; }
+    case 'sel-actions': batchActions(); break;
     case 'owner-approve': B().resolveOwnerReq(el.dataset.id, true); toast('已同意'); render(); break;
     case 'owner-reject': B().resolveOwnerReq(el.dataset.id, false); toast('已拒絕'); render(); break;
     case 'owner-cancel': B().cancelOwnerReq(el.dataset.id); toast('已取消申請'); render(); break;
