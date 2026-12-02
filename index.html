@@ -632,7 +632,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.6.6';
+const VERSION = '0.6.7';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -2134,6 +2134,12 @@ class LibraryBase {
       const p0 = { ...personalDefaults(), ...pickPersonal(this.mine.reading[id]) }, p1 = { ...personalDefaults(), ...pickPersonal(obj) };
       if (!sameDoc(p0, p1)) { const st = { ...p1, id, updatedAt: now }; this.mine.reading[id] = st; ops.push(['mine', 'reading', id, st]); }
     }
+    // 同一本書只能在一個地方：舊版本可能在家裡的書留了一份（其他人看得到舊的），存的時候順便拿掉
+    if ((to.kind === 'circle' || to.kind === 'private') && this.raw.books[id] && !(from && from.kind === 'shared') && this.canEdit) {
+      delete this.raw.books[id];
+      if (to.kind === 'circle' && !ops.some(o => o[0] === 'move')) ops.push(['move', id, { cid: to.cid, at: now }]);
+      ops.push(['delShared', 'books', id]);
+    }
     if (from && !same && fromLive) {   // 從原本的地方拿走
       if (from.kind === 'wish') { delete this.mine.wishlist[id]; ops.push(['delMine', 'wishlist', id]); }
       else if (from.kind === 'private') { delete this.mine.private[id]; ops.push(['delMine', 'private', id]); }
@@ -2249,6 +2255,52 @@ class LibraryBase {
   /* --- 小圈圈：大家平等；被邀請的人要按接受；可以只有自己；成員一樣的會提醒（不擋） --- */
   dupCircle(uids, exceptId) {
     return Object.values(this.circles).find(c => c.id !== exceptId && sameSet([...(c.members || []), ...(c.pending || [])], uids));
+  }
+  // 舊版本留下的重複：書已經在我的小圈圈（或隱私書籍）裡，家裡的書卻還有一份，不在圈裡的人看得到舊的那份
+  strayShared() {
+    const out = [];
+    for (const [cid, m] of Object.entries(this.cbooks)) {
+      if (!this.inCircle(cid)) continue;
+      for (const [id, cb] of Object.entries(m)) {
+        const sb = this.raw.books[id];
+        if (!sb || cb.deletedAt) continue;
+        out.push({ id, cid, title: cb.title || sb.title || '', newer: !sb.deletedAt && String(sb.updatedAt || '') > String(cb.updatedAt || '') });
+      }
+    }
+    for (const [id, pb] of Object.entries(this.mine.private)) {
+      const sb = this.raw.books[id];
+      if (!sb || pb.deletedAt) continue;
+      out.push({ id, priv: true, title: pb.title || sb.title || '', newer: !sb.deletedAt && String(sb.updatedAt || '') > String(pb.updatedAt || '') });
+    }
+    return out;
+  }
+  // 只留小圈圈（或隱私）那份；家裡那份比較新的話，先把它的資料搬進去。照片也一起搬
+  async fixStrays(list) {
+    if (!this.canEdit) return this._denied();
+    const size = this.isAdmin ? 40 : 1;   // 家人刪書要靠規則一本一本確認，一次一本
+    let n = 0;
+    for (let i = 0; i < list.length; i += size) {
+      const ops = [], done = [];
+      for (const s of list.slice(i, i + size)) {
+        const sb = this.raw.books[s.id]; if (!sb) continue;
+        const now = nowISO();
+        if (s.cid) {
+          const cb = (this.cbooks[s.cid] || {})[s.id]; if (!cb) continue;
+          if (s.newer) { const doc = { ...omitPersonal(sb), circleBy: cb.circleBy || this.me.uid, updatedAt: now }; delete doc.deletedAt; this.cbooks[s.cid][s.id] = doc; ops.push(['circleBook', s.cid, s.id, doc]); }
+          ops.push(['move', s.id, { cid: s.cid, at: now }]);
+        } else {
+          const pb = this.mine.private[s.id]; if (!pb) continue;
+          if (s.newer) { const doc = { ...pb, ...omitPersonal(sb), updatedAt: now }; delete doc.deletedAt; this.mine.private[s.id] = doc; ops.push(['mine', 'private', s.id, doc]); }
+        }
+        delete this.raw.books[s.id]; ops.push(['delShared', 'books', s.id]); done.push(s);
+      }
+      if (!ops.length) continue;
+      await this._batch(ops);
+      done.forEach(s => this._movePhotosLater(s.id, 'shared', s.cid ? 'c:' + s.cid : 'mine'));
+      n += done.length;
+    }
+    this.rebuild(); this._emit();
+    return n;
   }
   createCircle(name, invite) {
     const id = newId(), at = nowISO();
@@ -2999,6 +3051,8 @@ function syncNoteHTML() {
     const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
     h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  const strays = canEdit() && B().strayShared ? B().strayShared() : [];
+  if (strays.length) h += `<div class="banner warn"><p>有 ${strays.length} 本書同時在${strays.some(x => x.cid) ? '小圈圈' : '隱私書籍'}和家裡的書裡（舊版本留下的），其他人看得到家裡那份舊的。</p><button type="button" class="btn small primary" data-action="fix-strays">修好</button></div>`;
   if (pendingStuck()) h += `<div class="banner warn"><p>你的修改還沒傳到資料庫（等了 ${minsText(B().pendingAge())}），其他人看不到。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   return h;
 }
@@ -3061,6 +3115,7 @@ async function syncReport() {
     `專案 ${b.cfg.projectId}・書庫 ${b.lib}・我 ${b.me.uid}・${b.lib === b.me.uid ? '自己的書庫' : '加入別人的書庫'}`,
     `網路 ${navigator.onLine === false ? '離線' : '在線'}・裝到主畫面 ${standalone}・${navigator.userAgent}`,
     `共用的書：這台 ${Object.keys(b.raw.books || {}).length} 本・伺服器 ${app.serverCount ? (app.serverCount.err ? '問不到 ' + app.serverCount.err : app.serverCount.n + ' 本') : '還沒問'}・小圈圈 ${b.myCircles().length} 個・邀請 ${b.myInvites().length} 個`,
+    `重複（小圈圈或隱私＋家裡的書）：${b.strayShared().length} 本`,
     `最近改的共用書：${(() => { const x = latestShared(); return x ? `《${x.title || '書名待補'}》${x.updatedAt || ''}` : '沒有'; })()}`,
     `還沒傳上去的修改：${b.pendingAge() ? '有，最久等了 ' + minsText(b.pendingAge()) : '沒有'}・最近的寫入錯誤：${(b.writeErrs || []).map(e => e.code + ' ' + hhmmss(e.at)).join('、') || '沒有'}`,
     '—',
@@ -3112,6 +3167,22 @@ function syncDialog() {
       });
     }
   });
+}
+async function fixStraysFlow() {
+  const b = B(), list = b.strayShared(); if (!list.length) return;
+  const where = [...new Set(list.map(x => x.cid ? `小圈圈「${circleName(x.cid)}」` : '你的隱私書籍'))].join('、'), newer = list.filter(x => x.newer).length;
+  const ok = await dialog({
+    title: '修好重複的書', sheet: true,
+    body: `<p>這 ${list.length} 本書已經放進${esc(where)}，但家裡的書還留著放進去之前的那一份，所以不在圈裡的人還看得到，而且是舊的資料。</p>
+      <p class="hint">修好後只留${esc(where)}裡的那一份，家裡那份拿掉${newer ? `；其中 ${newer} 本家裡那份比較新，會先把它的資料搬過去` : ''}。照片也會一起搬。你看到的書不會變。</p>
+      <div class="list picklist" style="max-height:40vh;overflow:auto">${list.map(x => `<div class="row"><span class="tx"><b>${esc(x.title || '書名待補')}</b>${x.newer ? '<span>家裡那份比較新</span>' : ''}</span></div>`).join('')}</div>`,
+    actions: [{ label: '取消', kind: 'ghost', value: false }, { label: `修好 ${list.length} 本`, kind: 'primary', value: true }]
+  });
+  if (!ok) return;
+  toast('修理中…');
+  try { const n = await b.fixStrays(list); toast(`修好了：${n} 本書只留在${where}`); }
+  catch (e) { toast(errMsg(e), 'err'); }
+  render();
 }
 function closeAllDialogs() { openDialogs.slice().forEach(d => d.close(null)); }
 
@@ -6955,6 +7026,7 @@ document.addEventListener('click', async e => {
     case 'switch-account': app.loginError = ''; await signOutClean(); break;
     case 'sync-status': syncDialog(); break;
     case 'app-update': appUpdate(); break;
+    case 'fix-strays': fixStraysFlow(); break;
     case 'change-config':
       if (await confirmBox('更換 Firebase 設定？', '這台裝置會忘記目前的 Firebase 設定，資料仍然留在 Firebase 裡。', '更換')) { LS.del('tsundoku-firebase-config'); LS.del('tsundoku-mode'); LS.del(LIB_KEY); location.reload(); }
       break;
