@@ -172,6 +172,12 @@ button.row:hover{background:var(--bg)}
 .status::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}
 .status.demo{color:var(--brown)}
 .owners{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.owner .bind{font-size:12px;opacity:.75;margin-left:4px}
+.round-btn.on{background:var(--brown);color:#fff9f6}
+.pickrows input[type=radio]{accent-color:var(--brown);width:20px;height:20px;flex:none}
+.ownerlog{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;font-size:14px}
+.orrow{gap:8px}
+.ownerreq{border:1.5px solid var(--orange)}
 .owner{display:inline-flex;align-items:center;gap:2px;height:38px;padding:0 4px 0 14px;border-radius:999px;background:var(--peach);font-size:15px;font-weight:700}
 .owner button{width:30px;height:30px;border-radius:50%;border:0;background:transparent;color:var(--wood);font-size:16px}
 .owner button:hover{background:rgba(255,255,255,.6);color:var(--ink)}
@@ -250,6 +256,8 @@ button.row:hover{background:var(--bg)}
 .binfo span{font-size:12px;color:var(--wood)}
 .emptylayer{margin:14px 0 4px;padding:18px;border-radius:16px;background:var(--soft);text-align:center;font-size:13px;color:var(--wood)}
 #toasts{position:fixed;left:0;right:0;bottom:calc(98px + env(safe-area-inset-bottom,0px));z-index:60;display:flex;flex-direction:column;align-items:center;gap:8px;padding:0 16px;pointer-events:none}
+.toast .tact{margin-left:12px;padding:2px 4px;border:0;background:none;color:#ffd9a8;font:inherit;font-weight:700;text-decoration:underline;pointer-events:auto;cursor:pointer}
+.toast:has(.tact){pointer-events:auto;display:flex;align-items:center}
 .toast{max-width:440px;padding:11px 16px;border-radius:14px;background:var(--wood);color:#fff9f6;font-size:14px;box-shadow:0 8px 24px rgba(52,36,28,.25)}
 .toast.err{background:var(--danger);color:#ffffff}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
@@ -632,7 +640,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.6.7';
+const VERSION = '0.7.0';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -667,6 +675,7 @@ const LS = {
 };
 
 /* ---------- 資料規格 v1 ---------- */
+const OWNER_GRACE_MS = 7 * 864e5;   // 登記的人 7 天內可以自己改所有者
 function defaultMeta() { return { owners: ['爸爸', '我'], publishers: [], languages: [], binOnVerify: true, binDays: 30, lastBackupAt: null }; }
 function newRoom(name, order) { return { id: newId(), name, order, createdAt: nowISO() }; }
 function newCabinet(roomId, code) {
@@ -2053,6 +2062,77 @@ class LibraryBase {
   _run(ops) { if (ops.length) this._batch(ops).catch(e => this.onWriteError && this.onWriteError(e)); }
   _later(fn) { fn().catch(e => this.onWriteError && this.onWriteError(e)); }
   isPrivate(id) { return !!this.mine.private[id]; }
+  // 隱私只能放自己的書；別人的書不能放進他不在的小圈圈（家裡的書可以）
+  ownerRuleError(b, to) {
+    if (to.kind === 'private' && !this.isMyBook(b)) return this.myOwnerNames().length ? `隱私只能放自己的書：所有者要是「${this.myOwnerNames().join('」或「')}」。` : '隱私只能放自己的書，但你還沒有綁定的所有者：請管理者到「設定 › 所有者」綁定你的帳號。';
+    if (to.kind === 'circle') {
+      const ou = this.ownerUid(b.owner), c = this.circles[to.cid];
+      if (ou && c && !(c.members || []).includes(ou)) return `《${b.title || '書名待補'}》是「${b.owner}」的書，他不在小圈圈「${c.name || ''}」裡，不能放進去。`;
+    }
+    return '';
+  }
+  /* --- 所有者綁帳號（0.7）：綁了帳號的名字＝那個人的書；沒綁的（例如爸爸）＝家裡的書 --- */
+  ownerMap() { const m = this.meta.ownerLinks; return m && typeof m === 'object' && !Array.isArray(m) ? m : {}; }
+  ownerUid(name) { return (name && this.ownerMap()[name]) || null; }
+  myOwnerNames() { return (this.meta.owners || []).filter(n => this.ownerUid(n) === this.me.uid); }
+  isMyBook(b) { return !!b && this.ownerUid(b.owner) === this.me.uid; }
+  isFamilyUid(uid) { return !!uid && (uid === this.lib || uid in (this.directory || {})); }
+  // 只有管理者能綁定、改綁、解除
+  setOwnerLinks(map) {
+    if (!this.isAdmin) return this._denied();
+    this.meta.ownerLinks = clone(map); this._setMetaReplace({ ownerLinks: clone(map) }); this.rebuild(); this._emit();
+  }
+  // 改所有者要誰同意：看得到這本書、也能改它的人。回傳 uid、'circle'（圈裡其他人都可以）或 null（沒有人）
+  ownerApprover(b, requester) {
+    const fromUid = this.ownerUid(b.owner), cid = b.circle || this.circleOf(b.id);
+    if (cid) {
+      const mem = ((this.circles[cid] || {}).members || []).filter(u => u !== requester);
+      if (fromUid && mem.includes(fromUid)) return fromUid;
+      if (mem.includes(this.lib)) return this.lib;
+      return mem.length ? 'circle' : null;
+    }
+    if (b.ownership === 'wishlist' || b.private || this.isPrivate(b.id)) return null;
+    if (fromUid && fromUid !== requester && this.isFamilyUid(fromUid)) return fromUid;
+    return this.lib;
+  }
+  // 改所有者：same 沒改／direct 直接生效／ask 要 by 同意／no 不能改
+  ownerChangeRule(b, toName) {
+    const from = b.owner || '', to = toName || '';
+    if (from === to) return { mode: 'same' };
+    if (b.ownership === 'wishlist' || this.isAdmin) return { mode: 'direct' };
+    const me = this.me.uid, fromUid = this.ownerUid(from), toUid = this.ownerUid(to);
+    if (b.addedBy === me && Date.now() - Date.parse(b.addedAt || 0) < OWNER_GRACE_MS) return { mode: 'direct', grace: true };   // 登記的人 7 天內
+    if (fromUid === me) return { mode: 'direct' };      // 自己的書給別人
+    if (!fromUid && !toUid) return { mode: 'direct' };  // 家裡的書在沒綁帳號的名字之間互改
+    const by = this.ownerApprover(b, me);
+    if (!by) return { mode: 'no', why: (b.circle || this.circleOf(b.id)) ? '這個小圈圈只有你，沒有人能同意改所有者。' : '這本書只有你看得到，沒有人能同意改所有者；要先放回家裡的書。' };
+    return { mode: 'ask', by };
+  }
+  // 這件所有者變更是不是等我同意
+  canApproveOwner(b) {
+    const r = b && b.ownerReq; if (!r || r.by === this.me.uid) return false;
+    const by = this.ownerApprover(b, r.by);
+    return by === this.me.uid || (by === 'circle' && this.inCircle(b.circle || this.circleOf(b.id)));
+  }
+  ownerReqsForMe() { return Object.values(this.cache.books).filter(b => b.ownerReq && !b.deletedAt && this.canApproveOwner(b)); }
+  // 同意或拒絕；取消申請（申請的人自己）
+  resolveOwnerReq(id, ok) {
+    const b = this.cache.books[id], r = b && b.ownerReq; if (!r) return;
+    const at = nowISO();
+    this._ownerPatch(id, ok
+      ? { owner: r.to, ownerReq: null, ownerLog: [...(b.ownerLog || []), { from: b.owner || '', to: r.to, by: r.by, byName: r.byName || '', okBy: this.me.uid, okName: this.me.name || '', at }].slice(-20) }
+      : { ownerReq: null });
+  }
+  cancelOwnerReq(id) { if (this.cache.books[id] && this.cache.books[id].ownerReq) this._ownerPatch(id, { ownerReq: null }); }
+  // 只改所有者那幾個欄位；只能檢視的所有者改家裡的書時，直接寫（規則只讓他動這幾個欄位）
+  _ownerPatch(id, patch) {
+    const loc = this.locOf(id); if (!loc) return;
+    if (loc.kind === 'shared' && !this.canEdit) {
+      const doc = { ...this.raw.books[id], ...clone(patch), updatedAt: nowISO() };
+      this.raw.books[id] = doc; this._run([['shared', 'books', id, doc]]); this.rebuild(); this._emit(); return;
+    }
+    this.putBook({ ...this.cache.books[id], ...clone(patch) });
+  }
   inCircle(cid) { const c = this.circles[cid]; return !!(c && (c.members || []).includes(this.me.uid)); }
   myCircles() { return Object.values(this.circles).filter(c => this.inCircle(c.id)); }
   myInvites() { return Object.values(this.circles).filter(c => !this.inCircle(c.id) && (c.pending || []).includes(this.me.uid)); }
@@ -2115,6 +2195,9 @@ class LibraryBase {
     const same = !!from && from.kind === to.kind && from.cid === to.cid;
     if (!same && ((to.kind === 'shared' && !this.canEdit) || (from && fromLive && from.kind === 'shared' && !this.canEdit))) return this._denied();
     if (same && to.kind === 'shared' && !fromLive && !this.canEdit) return this._denied();
+    if (!from && !obj.addedBy) obj.addedBy = this.me.uid;   // 誰登記的（7 天內可以自己改所有者）
+    const bad = !same && !obj._noOwnerRule && this.ownerRuleError(obj, to); delete obj._noOwnerRule;
+    if (bad) { if (this.onWriteError) this.onWriteError({ code: 'tsundoku/owner', message: bad }); return; }
     obj.adult = !!obj.adult; delete obj.private; delete obj.circle;
     const ops = [], fromPhotos = this._photoLoc(id);
     if (to.kind === 'wish' || to.kind === 'private') {   // 自己的書：閱讀資料直接存在書上
@@ -2478,6 +2561,7 @@ class LocalBackend extends LibraryBase {
   _setShared() { this._save(); }
   _delShared() { this._save(); }
   _setMeta() { this._save(); }
+  _setMetaReplace() { this._save(); }
   _apply(op) {
     const [k, a, b, c, uid] = op;
     const cmap = (store, cid) => store[cid] || (store[cid] = {});
@@ -2790,6 +2874,8 @@ class FirebaseBackend extends LibraryBase {
   _setShared(col, id, obj) { this._w(this.F.setDoc(this.dref(col, id), obj)); }
   _delShared(col, id) { this._w(this.F.deleteDoc(this.dref(col, id))); }
   _setMeta(patch) { this._w(this.F.setDoc(this.dref('meta', 'settings'), patch, { merge: true })); }
+  // 整個欄位換掉（merge 會把舊的 key 留著，解除綁定就刪不掉）
+  _setMetaReplace(patch) { this._w(this.F.setDoc(this.dref('meta', 'settings'), patch, { mergeFields: Object.keys(patch) })); }
   async _batch(ops) {
     const F = this.F, commits = [];
     for (let i = 0; i < ops.length; i += 400) {
@@ -2995,9 +3081,13 @@ function promptBox(title, label, value = '', placeholder = '', max = 30) {
     actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '確定', kind: 'primary', get: el => el.querySelector('input').value.trim(), validate: el => { const ok = !!el.querySelector('input').value.trim(); if (!ok) toast('請輸入名稱', 'err'); return ok; } }]
   });
 }
-function toast(msg, kind = '') {
+function toast(msg, kind = '', act) {
   const t = document.createElement('div'); t.className = 'toast ' + kind; t.textContent = msg;
-  $('#toasts').append(t); setTimeout(() => t.remove(), kind === 'err' ? 5200 : 2600);
+  if (act) {   // 例如「復原」
+    const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'tact'; btn.textContent = act.label;
+    btn.addEventListener('click', () => { t.remove(); act.fn(); }); t.append(btn);
+  }
+  $('#toasts').append(t); setTimeout(() => t.remove(), act ? 7000 : kind === 'err' ? 5200 : 2600);
 }
 function errMsg(e) {
   const c = (e && e.code) || '';
@@ -3051,6 +3141,8 @@ function syncNoteHTML() {
     const why = [...new Set(err.map(s => syncCodeText(s.code)))].join('、');
     h += `<div class="banner err"><p>${esc(err.map(s => s.label).join('、'))}沒有同步（${esc(why)}），畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
   } else if (stale.length) h += `<div class="banner warn"><p>還沒連上資料庫，畫面上可能是舊資料。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
+  const oreqs = B() && B().ownerReqsForMe ? B().ownerReqsForMe() : [];
+  if (oreqs.length) h += `<div class="banner"><p>有 ${oreqs.length} 件所有者變更等你確認。</p><button type="button" class="btn small primary" data-action="owner-reqs">查看</button></div>`;
   const strays = canEdit() && B().strayShared ? B().strayShared() : [];
   if (strays.length) h += `<div class="banner warn"><p>有 ${strays.length} 本書同時在${strays.some(x => x.cid) ? '小圈圈' : '隱私書籍'}和家裡的書裡（舊版本留下的），其他人看得到家裡那份舊的。</p><button type="button" class="btn small primary" data-action="fix-strays">修好</button></div>`;
   if (pendingStuck()) h += `<div class="banner warn"><p>你的修改還沒傳到資料庫（等了 ${minsText(B().pendingAge())}），其他人看不到。</p><button type="button" class="link" data-action="sync-status">詳情</button></div>`;
@@ -3471,8 +3563,8 @@ const V = {
     body += `<section class="group"><h2>資料</h2><div class="list">${src}</div>${roleNote}</section>`;
     if (isAdmin()) body += membersHTML();
     if (b.kind === 'firebase' || b.kind === 'demo') body += circlesHTML();
-    if (canEdit()) body += `<section class="group"><h2>所有者</h2><div class="card"><div class="hint-row"><p class="hint">登記書籍時可以選的所有者。</p><button type="button" class="add-chip" data-action="edit-owners">編輯</button></div>
-        <div class="owners chips">${(m.owners || []).length ? m.owners.map(o => `<span class="owner static">${esc(o)}</span>`).join('') : '<span class="small muted">還沒有所有者，按「編輯」新增。</span>'}</div></div></section>
+    if (canEdit()) body += `<section class="group"><h2>所有者</h2><div class="card"><div class="hint-row"><p class="hint">登記書籍時可以選的所有者。綁定帳號的名字是那個人的書，沒綁的是家裡的書。</p><button type="button" class="add-chip" data-action="edit-owners">編輯</button></div>
+        <div class="owners chips">${(m.owners || []).length ? m.owners.map(o => { const u = B().ownerUid(o); return `<span class="owner static">${esc(o)}${u ? `<span class="bind">・${esc(u === B().me.uid ? '你' : personName(u))}</span>` : ''}</span>`; }).join('') : '<span class="small muted">還沒有所有者，按「編輯」新增。</span>'}</div></div></section>
       <section class="group"><h2>選單項目</h2><div class="list">
         <button type="button" class="row" data-action="manage-publishers"><span class="tx"><b>出版商</b><span>${publisherList().length} 個</span></span>${ICON.chev}</button>
         <button type="button" class="row" data-action="manage-categories"><span class="tx"><b>類型</b><span>${Object.keys(b.cache.categories || {}).length} 個</span></span>${ICON.chev}</button>
@@ -4269,6 +4361,16 @@ function commitDraft() {
   rememberPublisher(b.publisher);
   const was = B().cache.books[b.id], wasV = !!(was && was.verified);
   if (was) b.photoBin = was.photoBin || [];
+  app.ownerDone = null;
+  if (!d.isNew && was) {
+    const plan = B().ownerChangeRule(was, b.owner), me = B().me, at = nowISO();
+    if (plan.mode === 'ask') { b.ownerReq = { from: was.owner || '', to: b.owner || '', by: me.uid, byName: me.name || '', at }; b.owner = was.owner || ''; app.ownerDone = { ask: plan.by, id: b.id }; }
+    else if (plan.mode === 'no') b.owner = was.owner || '';
+    else if (plan.mode === 'direct') {
+      b.ownerLog = [...(was.ownerLog || []), { from: was.owner || '', to: b.owner || '', by: me.uid, byName: me.name || '', at }].slice(-20); b.ownerReq = null;
+      app.ownerDone = { id: b.id, from: was.owner || '', to: b.owner || '' };
+    }
+  }
   // 刪掉的照片（照書原本放的地方處理）：自己的書直接刪；家裡的書管理者直接刪，可修改的人先放進照片回收桶
   const removedP = (d.removedP || []).filter(p => d.removed.includes(p.id)), ownOld = !d.isNew && B()._photoPriv(b.id);
   if (ownOld) removedP.forEach(p => B().removePhoto(p.id, b.id));
@@ -4536,6 +4638,7 @@ Object.assign(V, {
     let body = `${navIds ? `<button type="button" class="navarrow prev" data-action="book-prev" aria-label="上一本"${prevId ? '' : ' disabled'}>${ICON.back}</button><button type="button" class="navarrow next" data-action="book-next" aria-label="下一本"${nextId ? '' : ' disabled'}>${ICON.chev}</button>` : ''}<div class="bookpane${slide}"><header class="page-head"><div class="toprow"><button type="button" class="icon-btn" data-action="back" aria-label="返回">${ICON.back}</button>${navIds && navIds.length > 1 ? `<span class="mid navpos" aria-label="第 ${navI + 1} 本，共 ${navIds.length} 本">${navI + 1} / ${navIds.length}</span>` : ''}<span class="acts"><button type="button" class="icon-btn fav${b.favorite ? ' on' : ''}" data-action="toggle-fav" aria-pressed="${!!b.favorite}" aria-label="${b.favorite ? '取消最愛' : '加到最愛'}">${ICON.heart}</button><button type="button" class="btn small soft" data-action="edit-book" data-id="${b.id}">${ICON.pencil}${mayEditBook(b) ? '編輯' : '寫紀錄'}</button></span></div></header>
       <div class="bhero">${coverThumb(b, 'bigcover')}<h1 class="title">${esc(b.title || '書名待補')}</h1>${b.subtitle ? `<p class="sub">${esc(b.subtitle)}</p>` : ''}${b.originalTitle ? `<p class="sub">原著名：${esc(b.originalTitle)}</p>` : ''}${b.series ? `<p class="sub">${esc(b.series)}${b.volume ? ` · 卷 ${esc(b.volume)}` : ''}</p>` : ''}<p class="bauthor">${esc(authorsText(b) || '作者待補')}</p>${b.private || b.circle || b.adult ? `<div class="bflags">${b.private ? `<span class="chip line">${ICON.lock}隱私・只有你看得到</span>` : ''}${b.circle ? `<span class="chip line">${ICON.lock}小圈圈「${esc(circleName(b.circle))}」</span>` : ''}${b.adult ? '<span class="chip adult">限制級</span>' : ''}</div>` : ''}${b.rating ? starsHTML(b.rating) : ''}${b.favorite || !b.verified ? `<span class="chips">${b.favorite ? `<span class="chip peach">${ICON.heart}我的最愛</span>` : ''}${b.verified ? '' : '<span class="chip line">待補資料</span>'}</span>` : ''}</div>
       <section class="card">${status}${b.readStatus === 'reading' && b.pages ? `<div class="progress"><div class="sub2"><span>讀到</span><b>${b.currentPage || 0} / ${b.pages} 頁</b></div><div class="bar"><i style="width:${clamp(Math.round((b.currentPage || 0) / b.pages * 100), 0, 100)}%"></i></div></div>` : b.readStatus === 'reading' && b.currentPage ? `<p class="readline">${ICON.book || ''}<span>讀到第 <b>${esc(b.currentPage)}</b> 頁</span></p>` : ''}${readingLine(b)}</section>`;
+    body += ownerSectionHTML(b);
     body += loanSectionHTML(b);
     body += cab && !isWish ? `<section class="loccard"><span class="small">${b.loan && !loanIn ? '借出前放在' : '放在哪裡'}</span><b class="mono">${esc(locLabel(loc))}</b><span class="small">${esc(locWords(loc))}</span>${b.locationNote ? `<span class="small locnote">補充：${esc(b.locationNote)}</span>` : ''}<button type="button" class="btn small accent" data-action="open-cab" data-id="${cab.id}">在書櫃上看</button></section>`
       : `<section class="card"><p class="hint" style="margin:0">${isWish ? '這本在願望清單裡，還沒買。' : '還沒放到書櫃上。'}${!isWish && b.locationNote ? `位置補充：${esc(b.locationNote)}` : ''}</p></section>`;
@@ -4701,7 +4804,8 @@ function setDraftField(el) {
     case 'loan-date': if (b.loan) b.loan.date = v; break;
     case 'loan-due': if (b.loan) b.loan.due = v; break;
     case 'quantity': b.quantity = v === '' ? null : Math.max(1, Math.round(Number(v)) || 1); break;
-    case 'visibility': b.circle = v.startsWith('c:') ? v.slice(2) : null; b.private = v === 'me'; render(); break;
+    case 'visibility': if (v === 'me' && !ensureMineForPrivate(d)) { render(); break; } b.circle = v.startsWith('c:') ? v.slice(2) : null; b.private = v === 'me'; render(); break;
+    case 'owner': b.owner = v; render(); break;
     case 'tagsText': b.tags = v.split(/[#\s,，]+/).map(t => t.trim()).filter(Boolean); break;
     case 'volume': case 'pages': case 'price': case 'currentPage': case 'printing': b[f] = num(v); break;
     case 'isbn': b.isbn = isbnDigits(v); break;
@@ -4809,24 +4913,24 @@ async function moreAction(a, el) {
     case 'del-author': if (d) { d.book.authors.splice(+el.dataset.i, 1); render(); } break;
     case 'bk-star': if (d) { const i = +el.dataset.i; d.book.rating = d.book.rating === i ? i - 0.5 : i; render(); } break;
     case 'bk-star-clear': if (d) { d.book.rating = null; render(); } break;
-    case 'bk-toggle': if (d) { d.book[el.dataset.f] = !d.book[el.dataset.f]; render(); } break;
+    case 'bk-toggle': if (d) { if (el.dataset.f === 'private' && !d.book.private && !ensureMineForPrivate(d)) return; d.book[el.dataset.f] = !d.book[el.dataset.f]; render(); } break;
     case 'photo-del': if (d) { const i = d.photos.findIndex(p => p.id === el.dataset.id); if (i >= 0) { const p = d.photos[i]; d.photos.splice(i, 1); if (!p.isNew) { d.removed.push(p.id); (d.removedP || (d.removedP = [])).push(p); } render(); } } break;
     case 'pick-book-loc': openPicker('book'); break;
     case 'clear-book-loc': if (d) { d.book.location = null; render(); } break;
     case 'save-next': {
-      if (!d || !(await isbnOkToSave(d)) || !(await okToMoveToWish(d)) || !(await okToChangeVisibility(d))) return;
+      if (!d || !(await isbnOkToSave(d)) || !(await okOwnership(d)) || !(await okToMoveToWish(d)) || !(await okToChangeVisibility(d))) return;
       const b = commitDraft(), nid = neighborId(b.id, 1);
       app.bookDraft = null;
-      if (!nid) { toast('已儲存，這是最後一本了'); popLevels(1); break; }
+      if (!nid) { if (!ownerToast()) toast('已儲存，這是最後一本了'); popLevels(1); break; }
       const st = app.stack; if (st.length >= 2 && st[st.length - 2].name === 'book') st[st.length - 2] = { name: 'book', id: nid };
       await openEditBook(nid, true);
-      toast('已儲存，接著編輯下一本');
+      if (!ownerToast()) toast('已儲存，接著編輯下一本');
       break;
     }
     case 'save-book': {
-      if (!d || !(await isbnOkToSave(d)) || !(await okToMoveToWish(d)) || !(await okToChangeVisibility(d))) return;
+      if (!d || !(await isbnOkToSave(d)) || !(await okOwnership(d)) || !(await okToMoveToWish(d)) || !(await okToChangeVisibility(d))) return;
       const b = commitDraft(), origin = d.origin, isNew = d.isNew;
-      app.bookDraft = null; toast('已儲存');
+      app.bookDraft = null; if (!ownerToast()) toast('已儲存');
       if (origin === 'scan') { app.scan.lastSaved = b.title || '書名待補'; app.scan.status = 'idle'; popLevels(1); }
       else if (isNew) { app.stack[app.stack.length - 1] = { name: 'book', id: b.id }; render(); }
       else popLevels(1);
@@ -4872,7 +4976,7 @@ function segExtra(s, v) {
     const b = d.book;
     if (v === 'loan') { if (!b.loan) b.loan = d.loanStash || { dir: 'out', person: '', date: todayStr() }; b.ownership = b.loan.dir === 'in' ? 'borrowed' : 'owned'; }
     else { if (b.loan) d.loanStash = b.loan; b.loan = null; b.ownership = v; }
-    if (!canEdit() && v !== 'wishlist') b.private = true;   // 只能檢視的人自己加的書，不是願望清單就只能是隱私
+    if (!canEdit() && v !== 'wishlist') { b.private = true; if (!B().isMyBook(b)) ensureMineForPrivate(d); }   // 只能檢視的人自己加的書，不是願望清單就只能是隱私（所有者是自己）
   }
   else if (s === 'bk-loan-dir' && d && d.book.loan) { d.book.loan.dir = v; d.book.ownership = v === 'in' ? 'borrowed' : 'owned'; }
   else if (s === 'bk-status' && d) { d.book.readStatus = v; if (v === 'reading' && !d.book.startDate) d.book.startDate = todayStr(); if (v === 'done' && !d.book.finishDate) d.book.finishDate = todayStr(); }
@@ -4925,15 +5029,104 @@ function visSwitches(d) {
   const adult = isMinorMe() ? '' : `<div class="swcard"><b>限制級</b><button type="button" class="switch" role="switch" aria-checked="${!!b.adult}" aria-label="限制級" data-action="bk-toggle" data-f="adult"></button><span class="small muted">初心者看不到</span></div>`;
   const circles = B().myCircles().sort((x, y) => zhColl.compare(x.name || '', y.name || ''));
   const visNow = b.circle ? 'c:' + b.circle : privOn ? 'me' : 'pub';
+  const ou = B().ownerUid(b.owner);   // 別人的書不能放進他不在的小圈圈
   // 有小圈圈：改成選單（公開／只有我／小圈圈）
   const priv = circles.length && !isWish
     ? `<div class="swcard"><b>${ICON.lock}隱私</b><span></span><select class="vissel" data-field="visibility" aria-label="誰看得到">
         <option value="pub"${visNow === 'pub' ? ' selected' : ''}${canEdit() ? '' : ' disabled'}>公開</option>
         <option value="me"${visNow === 'me' ? ' selected' : ''}>只有我</option>
-        ${circles.map(c => `<option value="c:${c.id}"${visNow === 'c:' + c.id ? ' selected' : ''}>小圈圈「${esc(c.name)}」</option>`).join('')}</select>
+        ${circles.map(c => { const off = ou && visNow !== 'c:' + c.id && !(c.members || []).includes(ou); return `<option value="c:${c.id}"${visNow === 'c:' + c.id ? ' selected' : ''}${off ? ' disabled' : ''}>小圈圈「${esc(c.name)}」${off ? `（${esc(b.owner)}不在圈裡）` : ''}</option>`; }).join('')}</select>
         <span class="small muted">${visNow === 'pub' ? '家人都看得到' : visNow === 'me' ? '只有你看得到' : '只有圈裡的人看得到'}</span></div>`
     : `<div class="swcard"><b>${ICON.lock}隱私</b><button type="button" class="switch" role="switch" aria-checked="${privOn}" aria-label="隱私" data-action="bk-toggle" data-f="private"${privLocked ? ' disabled' : ''}></button><span class="small muted">${privHint}</span></div>`;
   return `<div class="swpair"${adult ? '' : ' style="grid-template-columns:1fr"'}>${adult}${priv}</div>`;
+}
+/* ---------- 所有者（0.7）：綁帳號、隱私只放自己的書、改所有者要誰同意 ---------- */
+// 切到「只有我」：所有者不是自己的話，能直接改就自動改成自己的名字，不能就擋下來
+function ensureMineForPrivate(d) {
+  const b = d.book, bk = B();
+  if (bk.isMyBook(b)) return true;
+  const mine = bk.myOwnerNames();
+  if (!mine.length) { toast('隱私只能放自己的書，但你還沒有綁定的所有者：請管理者到「設定 › 所有者」綁定你的帳號。', 'err'); return false; }
+  const was = d.isNew ? null : bk.cache.books[b.id];
+  const r = was ? bk.ownerChangeRule(was, mine[0]) : { mode: 'direct' };
+  if (r.mode !== 'direct') { toast(`隱私只能放自己的書。《${b.title || '書名待補'}》的所有者是「${b.owner || '未填'}」，要先把所有者改成你的。`, 'err'); return false; }
+  b.owner = mine[0]; toast(`所有者改成「${mine[0]}」（隱私只能放自己的書）`);
+  return true;
+}
+// 誰要同意（顯示用）
+function approverText(by, b) {
+  if (!by) return '管理者';
+  if (by === 'circle') return `小圈圈「${circleName(b && (b.circle || B().circleOf(b.id)))}」的其他人`;
+  if (by === B().lib) return by === B().me.uid ? '你' : `管理者（${personName(by)}）`;
+  return `「${personName(by)}」`;
+}
+// 存檔時所有者會怎樣
+function ownerPlan(d) {
+  const b = d.book, was = d.isNew ? null : B().cache.books[b.id];
+  if (!was) return { mode: 'direct', from: b.owner || '', to: b.owner || '' };
+  return { ...B().ownerChangeRule(was, b.owner), from: was.owner || '', to: b.owner || '' };
+}
+// 存檔前：所有者能不能改；隱私、小圈圈的所有者規則
+async function okOwnership(d) {
+  const b = d.book, bk = B(), plan = ownerPlan(d);
+  if (plan.mode === 'no') { await infoBox('沒辦法改所有者', `<p>${esc(plan.why)}</p>`); return false; }
+  if (b.ownership === 'wishlist') return true;
+  const to = b.circle && bk.inCircle(b.circle) ? { kind: 'circle', cid: b.circle } : b.private ? { kind: 'private' } : { kind: 'shared' };
+  const from = d.isNew ? null : bk.locOf(b.id), same = !!from && from.kind === to.kind && from.cid === to.cid;
+  if (same && plan.mode === 'same') return true;   // 舊資料沒動到所有者和位置，照舊存
+  const bad = bk.ownerRuleError(b, to);
+  if (bad) { await infoBox('不能這樣存', `<p>${esc(bad)}</p>`); return false; }
+  return true;
+}
+// 存檔後的提示：改了所有者可以復原；送出申請就說要等誰
+function ownerToast() {
+  const o = app.ownerDone; app.ownerDone = null; if (!o) return false;
+  if (o.ask) { toast(`已儲存。改所有者要${approverText(o.ask, B().cache.books[o.id])}同意，已送出申請`); return true; }
+  toast(`已儲存，所有者改成「${o.to || '未填'}」`, '', { label: '復原', fn: () => undoOwner(o) });
+  return true;
+}
+function undoOwner(o) {
+  const bk = B(), b = bk.cache.books[o.id]; if (!b || (b.owner || '') !== o.to) return;
+  bk.put('books', { ...b, owner: o.from, ownerLog: [...(b.ownerLog || []), { from: o.to, to: o.from, by: bk.me.uid, byName: bk.me.name || '', at: nowISO(), undo: true }].slice(-20) });
+  toast(`已復原，所有者是「${o.from || '未填'}」`); render();
+}
+// 書的詳細頁：等確認的變更、所有者紀錄
+function ownerSectionHTML(b) {
+  const bk = B(), r = b.ownerReq;
+  let h = '';
+  if (r) {
+    const mine = r.by === bk.me.uid, can = bk.canApproveOwner(b);
+    h += `<section class="card ownerreq"><p style="margin:0"><b>所有者變更待確認</b></p><p class="small" style="margin:4px 0 0">「${esc(r.from || '未填')}」→「${esc(r.to || '未填')}」・${esc(r.byName || personName(r.by))} 申請，等${esc(approverText(bk.ownerApprover(b, r.by), b))}同意</p>
+      ${can ? `<div class="grid2" style="margin-top:10px"><button type="button" class="btn soft" data-action="owner-reject" data-id="${b.id}">拒絕</button><button type="button" class="btn primary" data-action="owner-approve" data-id="${b.id}">同意</button></div>` : mine ? `<button type="button" class="btn small ghost" data-action="owner-cancel" data-id="${b.id}" style="margin-top:8px">取消申請</button>` : ''}</section>`;
+  }
+  const log = b.ownerLog || [];
+  if (log.length) h += `<section class="group"><h2>所有者紀錄</h2><div class="card"><ul class="ownerlog">${log.slice().reverse().map(x => `<li><span class="small muted">${esc(fmtDate(x.at))}</span> 「${esc(x.from || '未填')}」→「${esc(x.to || '未填')}」<span class="small muted">・${esc(x.byName || personName(x.by))}${x.undo ? '復原' : '改的'}${x.okBy ? `，${esc(x.okName || personName(x.okBy))}同意` : ''}</span></li>`).join('')}</ul></div></section>`;
+  return h;
+}
+// 等我確認的所有者變更
+async function ownerReqsDialog() {
+  const bk = B();
+  if (!bk.ownerReqsForMe().length) return;
+  await dialog({
+    title: '所有者變更等你確認', sheet: true, focus: false, body: '<div class="list" id="or-list"></div>', actions: [{ label: '關閉', kind: 'primary' }],
+    onOpen: (el, close) => {
+      const box = el.querySelector('#or-list');
+      const draw = () => {
+        const list = bk.ownerReqsForMe().sort((x, y) => String(x.ownerReq.at).localeCompare(String(y.ownerReq.at)));
+        if (!list.length) { close(null); return; }
+        box.innerHTML = list.map(b => `<div class="row orrow"><span class="tx"><b>${esc(b.title || '書名待補')}</b><span>「${esc(b.ownerReq.from || '未填')}」→「${esc(b.ownerReq.to || '未填')}」・${esc(b.ownerReq.byName || personName(b.ownerReq.by))} 申請</span></span>
+          <button type="button" class="btn small soft" data-no="${b.id}">拒絕</button><button type="button" class="btn small primary" data-ok="${b.id}">同意</button></div>`).join('');
+      };
+      draw();
+      box.addEventListener('click', ev => {
+        const t = ev.target.closest('button'); if (!t) return;
+        if (t.dataset.ok) { bk.resolveOwnerReq(t.dataset.ok, true); toast('已同意'); }
+        else if (t.dataset.no) { bk.resolveOwnerReq(t.dataset.no, false); toast('已拒絕'); }
+        draw();
+      });
+    }
+  });
+  render();
 }
 async function okToChangeVisibility(d) {
   const id = d.book.id, t = d.book.title || '書名待補', from = B().locOf(id), toC = d.book.ownership !== 'wishlist' && d.book.circle ? d.book.circle : null;
@@ -5553,21 +5746,40 @@ async function pickAdvFilter() {
 }
 
 /* ---------- 設定：編輯所有者 ---------- */
+// 管理者：幫一個所有者名字選要綁的家人帳號（還沒登入過的家人沒有帳號可綁）
+async function pickOwnerAccount(name, cur) {
+  const bk = B(), seen = new Set([bk.me.uid]), accts = [{ uid: bk.me.uid, name: bk.me.name || '我', email: bk.me.email, me: true }];
+  const uidOf = m => m.uid || (bk.kind === 'demo' ? (Object.values(DEMO_USERS).find(u => u.email === m.email) || {}).uid : '') || '';
+  Object.values(bk.members || {}).forEach(m => { const u = uidOf(m); if (u && !seen.has(u)) { seen.add(u); accts.push({ uid: u, name: m.name || m.gname || m.email, email: m.email }); } });
+  const waiting = Object.values(bk.members || {}).filter(m => !uidOf(m));
+  const bound = u => (bk.meta.owners || []).filter(n => n !== name && bk.ownerUid(n) === u);
+  return dialog({
+    title: `「${name}」綁定給誰？`, sheet: true, focus: false,
+    body: `<p class="hint" style="margin-top:0">綁定之後，所有者是「${esc(name)}」的書就是那個人的：只有他能把書鎖隱私，別人要改所有者要他同意。</p>
+      <div class="list pickrows">
+        <label class="row"><input type="radio" name="oa" value=""${cur ? '' : ' checked'}><span class="tx"><b>不綁定</b><span>家裡的書（例如爸爸的書）</span></span></label>
+        ${accts.map(a => `<label class="row"><input type="radio" name="oa" value="${esc(a.uid)}"${cur === a.uid ? ' checked' : ''}><span class="tx"><b>${esc(a.name)}${a.me ? '（你）' : ''}</b><span>${esc(a.email || '')}${bound(a.uid).length ? `・也綁了「${esc(bound(a.uid).join('」「'))}」` : ''}</span></span></label>`).join('')}
+      </div>${waiting.length ? `<p class="hint">${esc(waiting.map(m => m.name || m.email).join('、'))} 還沒登入過，登入一次之後才能綁定。</p>` : ''}`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '確定', kind: 'primary', get: el => { const r = el.querySelector('input[name="oa"]:checked'); return r ? r.value : ''; } }]
+  });
+}
 async function editOwners() {
-  const books = Object.values(B().cache.books), used = tally(books, b => b.owner);
-  const list = (B().meta.owners || []).map(n => ({ name: n, orig: n }));
+  const books = Object.values(B().cache.books), used = tally(books, b => b.owner), admin = isAdmin();
+  const list = (B().meta.owners || []).map(n => ({ name: n, orig: n, uid: B().ownerUid(n) || '' }));
+  const who = u => u === B().me.uid ? '你' : personName(u);
   const res = await dialog({
     title: '編輯所有者', focus: false,
-    body: `<p class="hint">用箭頭調整順序，書籍頁的篩選按鈕和選單都會照這個順序。</p><div class="list mgr ownedit" id="own-list"></div><button type="button" class="opt-add" id="own-add">${ICON.plus}<span>新增所有者</span></button>`,
+    body: `<p class="hint">用箭頭調整順序，書籍頁的篩選按鈕和選單都會照這個順序。${admin ? '人像按鈕可以把名字綁定到家人的帳號。' : ''}</p><div class="list mgr ownedit" id="own-list"></div><button type="button" class="opt-add" id="own-add">${ICON.plus}<span>新增所有者</span></button>`,
     actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '儲存', kind: 'primary', get: () => ({ list }) }],
     onOpen: el => {
       const box = el.querySelector('#own-list');
       const draw = () => {
-        box.innerHTML = list.length ? list.map((x, i) => `<div class="row"><span class="tx"><b>${esc(x.name)}</b><span>${x.orig ? (used[x.orig] ? used[x.orig] + ' 本' : '沒有書') : '新增的'}${x.orig && x.orig !== x.name ? `・原本叫「${esc(x.orig)}」` : ''}</span></span>
+        box.innerHTML = list.length ? list.map((x, i) => { const lock = !admin && !!x.uid; return `<div class="row"><span class="tx"><b>${esc(x.name)}</b><span>${x.orig ? (used[x.orig] ? used[x.orig] + ' 本' : '沒有書') : '新增的'}${x.orig && x.orig !== x.name ? `・原本叫「${esc(x.orig)}」` : ''}・${x.uid ? `綁定 ${esc(who(x.uid))}` : '家裡的'}</span></span>
           <button type="button" class="round-btn sm" data-up="${i}" aria-label="${esc(x.name)} 往上移"${i === 0 ? ' disabled' : ''}>${ICON.up}</button>
           <button type="button" class="round-btn sm" data-down="${i}" aria-label="${esc(x.name)} 往下移"${i === list.length - 1 ? ' disabled' : ''}>${ICON.down}</button>
-          <button type="button" class="round-btn sm" data-ren="${i}" aria-label="${esc(x.name)} 改名">${ICON.pencil}</button>
-          <button type="button" class="round-btn sm danger" data-del="${i}" aria-label="刪除 ${esc(x.name)}">${ICON.trash}</button></div>`).join('')
+          ${admin ? `<button type="button" class="round-btn sm${x.uid ? ' on' : ''}" data-bind="${i}" aria-label="${esc(x.name)} 綁定帳號">${ICON.user}</button>` : ''}
+          <button type="button" class="round-btn sm" data-ren="${i}" aria-label="${esc(x.name)} 改名"${lock ? ' disabled' : ''}>${ICON.pencil}</button>
+          <button type="button" class="round-btn sm danger" data-del="${i}" aria-label="刪除 ${esc(x.name)}"${lock ? ' disabled' : ''}>${ICON.trash}</button></div>`; }).join('') + (!admin && list.some(x => x.uid) ? '<p class="hint" style="padding:8px 14px;margin:0">綁定了帳號的名字，只有管理者能改名或刪除。</p>' : '')
           : '<p class="hint" style="padding:14px;margin:0">還沒有所有者。</p>';
       };
       draw();
@@ -5575,6 +5787,7 @@ async function editOwners() {
         const b = ev.target.closest('button'); if (!b || b.disabled) return;
         const d = b.dataset;
         if (d.up) { const i = +d.up; [list[i - 1], list[i]] = [list[i], list[i - 1]]; }
+        else if (d.bind) { const x = list[+d.bind], u = await pickOwnerAccount(x.name, x.uid); if (u === null) return; x.uid = u; }
         else if (d.down) { const i = +d.down; [list[i + 1], list[i]] = [list[i], list[i + 1]]; }
         else if (d.ren) {
           const x = list[+d.ren], n = await promptBox('改名', '新的名字', x.name);
@@ -5599,6 +5812,19 @@ async function editOwners() {
   if (!res) return;
   const finalNames = list.map(x => x.name), ren = {};
   list.forEach(x => { if (x.orig && x.orig !== x.name) ren[x.orig] = x.name; });
+  // 綁定改了：先講清楚哪些書會變成誰的
+  let links = null;
+  if (admin) {
+    const old = B().ownerMap(), next = {}; list.forEach(x => { if (x.uid) next[x.name] = x.uid; });
+    const lines = list.filter(x => (x.orig ? old[x.orig] || '' : '') !== (x.uid || '')).map(x => {
+      const o = x.orig ? old[x.orig] || '' : '', n = used[x.orig] || 0, nb = n ? `${n} 本書` : '以後的書';
+      return !o ? `「${esc(x.name)}」綁定給 ${esc(who(x.uid))}：${nb}會變成${x.uid === B().me.uid ? '你' : ` ${esc(who(x.uid))} `}的`
+        : !x.uid ? `「${esc(x.name)}」解除綁定：${nb}會變回家裡的書`
+        : `「${esc(x.name)}」改綁 ${esc(who(o))} → ${esc(who(x.uid))}：${nb}會變成 ${esc(who(x.uid))} 的`;
+    });
+    if (lines.length && !(await dialog({ title: '改綁定的帳號？', body: `<p>${lines.join('<br>')}</p><p class="hint">小圈圈和隱私裡、你看不到的書也一樣。</p>`, actions: [{ label: '取消', kind: 'ghost', value: false }, { label: '確定', kind: 'primary', value: true }] }))) return;
+    if (JSON.stringify(next) !== JSON.stringify(old)) links = next;
+  }
   const kept = new Set(list.map(x => x.orig).filter(Boolean));
   const removed = new Set((B().meta.owners || []).filter(o => !kept.has(o) && !finalNames.includes(o)));
   let n = 0;
@@ -5607,6 +5833,7 @@ async function editOwners() {
     else if (b.owner && removed.has(b.owner)) { B().put('books', { ...b, owner: '' }); n++; }
   });
   B().putMeta({ owners: finalNames });
+  if (links) B().setOwnerLinks(links);
   const fix = v => ren[v] !== undefined ? ren[v] : removed.has(v) ? null : v;
   if (app.session.owner) { const v = fix(app.session.owner); app.session.owner = v || ''; saveSession(); }
   if (!TOP_FILTERS.includes(app.bookFilter)) app.bookFilter = fix(app.bookFilter) || 'all';
@@ -6217,17 +6444,20 @@ async function leaveCircleFlow(cid) {
       }
     });
     if (!r) return false;
+    let notMine = 0;
     for (const id of r.ids) {
       const x = b.cache.books[id]; if (!x) continue;
+      if (r.act === 'me' && !b.isMyBook(x)) { notMine++; continue; }   // 隱私只能放自己的書
       if (r.act === 'keep') kept.add(id);
       else if (r.act === 'pub') b.put('books', { ...x, circle: null, private: false });
       else if (r.act === 'me') b.put('books', { ...x, circle: null, private: true });
       else if (r.act === 'bin') {
-        if (last) { b.put('books', { ...x, circle: null, private: true }); b.binBook(id, 'circle:' + name); }   // 圈要解散了：丟進自己的回收桶，之後還能還原
+        if (last) { b.put('books', { ...x, circle: null, private: true, _noOwnerRule: true }); b.binBook(id, 'circle:' + name); }   // 圈要解散了：丟進自己的回收桶，之後還能還原
         else b.binBook(id);
       }
     }
-    toast({ keep: '留在圈裡', pub: '已公開', me: '已改成只有你看得到', bin: '已丟進回收桶' }[r.act] + `（${r.ids.length} 本）`);
+    if (notMine) toast(`${notMine} 本不是你的書，不能鎖隱私（隱私只能放自己的書）`, 'err');
+    if (r.ids.length > notMine) toast({ keep: '留在圈裡', pub: '已公開', me: '已改成只有你看得到', bin: '已丟進回收桶' }[r.act] + `（${r.ids.length - notMine} 本）`);
   }
   const binLeft = last ? Object.values(b.trash || {}).filter(x => x.circle === cid).length : 0;
   const ok = await confirmBox(`退出「${name}」？`, last
@@ -6745,6 +6975,12 @@ service cloud.firestore {
         return existsAfter(movePath(bookId))
           && existsAfter(/databases/$(database)/documents/users/$(lib)/circles/$(movedCid(bookId))/photos/$(id));
       }
+      // 只能檢視的家人：可以同意或拒絕「自己的書」（所有者綁定到自己）的所有者變更，只能動所有者那幾個欄位
+      function ownerApproval() {
+        return isMember()
+          && get(/databases/$(database)/documents/users/$(lib)/meta/settings).data.get('ownerLinks', {}).get(resource.data.get('owner', ''), '') == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['owner', 'ownerReq', 'ownerLog', 'updatedAt']);
+      }
       // 解散的小圈圈（成員是空的）：管理者可以讀出來清掉
       function dissolvedForOwner(cid) {
         return isOwner() && get(circlePath(cid)).data.members == [];
@@ -6771,7 +7007,8 @@ service cloud.firestore {
       // 初心者只讀得到 adult == false 的書
       match /books/{id} {
         allow read: if canRead() && (!isMinor() || resource.data.adult == false);
-        allow create, update: if canEdit();
+        allow create: if canEdit();
+        allow update: if canEdit() || ownerApproval();
         allow delete: if isOwner()
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/private/$(id)) || movedToCircle(id)));
       }
@@ -6784,12 +7021,12 @@ service cloud.firestore {
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/privatePhotos/$(id))
                             || photoMovedToCircle(resource.data.bookId, id)));
       }
-      // 設定：回收桶的天數和開關只有管理者能改
+      // 設定：回收桶的天數和開關、所有者綁定的帳號只有管理者能改
       match /meta/{id} {
         allow read: if canRead();
         allow create: if isOwner();
         allow update: if isOwner()
-          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify']));
+          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks']));
         allow delete: if isOwner();
       }
       // 家人名單：管理者管理；家人只能看自己那一筆，登入時更新自己的 uid 和最後上線時間
@@ -7027,6 +7264,10 @@ document.addEventListener('click', async e => {
     case 'sync-status': syncDialog(); break;
     case 'app-update': appUpdate(); break;
     case 'fix-strays': fixStraysFlow(); break;
+    case 'owner-reqs': ownerReqsDialog(); break;
+    case 'owner-approve': B().resolveOwnerReq(el.dataset.id, true); toast('已同意'); render(); break;
+    case 'owner-reject': B().resolveOwnerReq(el.dataset.id, false); toast('已拒絕'); render(); break;
+    case 'owner-cancel': B().cancelOwnerReq(el.dataset.id); toast('已取消申請'); render(); break;
     case 'change-config':
       if (await confirmBox('更換 Firebase 設定？', '這台裝置會忘記目前的 Firebase 設定，資料仍然留在 Firebase 裡。', '更換')) { LS.del('tsundoku-firebase-config'); LS.del('tsundoku-mode'); LS.del(LIB_KEY); location.reload(); }
       break;

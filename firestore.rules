@@ -65,6 +65,12 @@ service cloud.firestore {
         return existsAfter(movePath(bookId))
           && existsAfter(/databases/$(database)/documents/users/$(lib)/circles/$(movedCid(bookId))/photos/$(id));
       }
+      // 只能檢視的家人：可以同意或拒絕「自己的書」（所有者綁定到自己）的所有者變更，只能動所有者那幾個欄位
+      function ownerApproval() {
+        return isMember()
+          && get(/databases/$(database)/documents/users/$(lib)/meta/settings).data.get('ownerLinks', {}).get(resource.data.get('owner', ''), '') == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['owner', 'ownerReq', 'ownerLog', 'updatedAt']);
+      }
       // 解散的小圈圈（成員是空的）：管理者可以讀出來清掉
       function dissolvedForOwner(cid) {
         return isOwner() && get(circlePath(cid)).data.members == [];
@@ -91,7 +97,8 @@ service cloud.firestore {
       // 初心者只讀得到 adult == false 的書
       match /books/{id} {
         allow read: if canRead() && (!isMinor() || resource.data.adult == false);
-        allow create, update: if canEdit();
+        allow create: if canEdit();
+        allow update: if canEdit() || ownerApproval();
         allow delete: if isOwner()
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/private/$(id)) || movedToCircle(id)));
       }
@@ -104,12 +111,12 @@ service cloud.firestore {
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/privatePhotos/$(id))
                             || photoMovedToCircle(resource.data.bookId, id)));
       }
-      // 設定：回收桶的天數和開關只有管理者能改
+      // 設定：回收桶的天數和開關、所有者綁定的帳號只有管理者能改
       match /meta/{id} {
         allow read: if canRead();
         allow create: if isOwner();
         allow update: if isOwner()
-          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify']));
+          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks']));
         allow delete: if isOwner();
       }
       // 家人名單：管理者管理；家人只能看自己那一筆，登入時更新自己的 uid 和最後上線時間
