@@ -125,12 +125,12 @@ service cloud.firestore {
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/privatePhotos/$(id))
                             || photoMovedToCircle(resource.data.bookId, id)));
       }
-      // 設定：回收桶的天數和開關、所有者綁定的帳號只有管理者能改
+      // 設定：回收桶的天數和開關、所有者綁定的帳號、書庫名字只有管理者能改
       match /meta/{id} {
         allow read: if canRead();
         allow create: if isOwner();
         allow update: if isOwner()
-          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks']));
+          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks', 'libName']));
         allow delete: if isOwner();
       }
       // 家人名單：管理者管理；家人只能看自己那一筆，登入時更新自己的 uid 和最後上線時間

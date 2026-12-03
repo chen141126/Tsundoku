@@ -168,6 +168,14 @@ button.row:hover{background:var(--bg)}
 .row .tx b{font-size:15px}
 .row .tx span{font-size:12px;color:var(--wood);word-break:break-all}
 .row .tx span.btags{color:#e8730c;font-weight:600}
+.libname{display:inline-flex;align-items:center;gap:4px;font:inherit;font-weight:800;color:var(--brown);background:#fbe6da;border:0;border-radius:999px;padding:4px 8px 4px 10px;margin:0 8px 6px 0}
+.libname svg{width:15px;height:15px}
+.libs .row .tx{background:none;border:0;font:inherit;text-align:left;padding:0;color:inherit}
+.libs .row.on{background:#fff4ea}
+.libs .row .link{margin-left:4px}
+.checkrow{display:flex;gap:10px;align-items:flex-start;margin-top:12px;font-size:14px;line-height:1.5}
+.checkrow input{margin-top:4px;flex:none;width:18px;height:18px;accent-color:var(--brown)}
+.guide li{margin-bottom:8px;line-height:1.6}
 .tagsug{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .tagsug:empty{display:none}
 .tagsug button{font:inherit;font-size:13px;border:1px solid #f3c39a;background:#fff4ea;color:#c45f08;border-radius:999px;padding:4px 10px}
@@ -662,7 +670,7 @@ button.star{width:34px;height:34px}
 <div id="toasts" aria-live="polite"></div>
 <script type="module">
 /* ========= 吋讀 Tsundoku · 第一階段：地基、書櫃編輯器、匯出備份 ========= */
-const VERSION = '0.7.5';
+const VERSION = '0.7.6';
 const SCHEMA_VERSION = 1;
 const FB_VERSION = '10.12.2';
 const COLS = ['rooms', 'cabinets', 'categories', 'books'];
@@ -2073,6 +2081,196 @@ const isLegacyBook = b => (b.ownership === 'wishlist' && !b.deletedAt) || PERSON
 const ROLE_LABEL = { admin: '管理者', editor: '可修改', viewer: '只能檢視' };
 const LIB_KEY = 'tsundoku-library';          // 用邀請連結加入時，記住要連哪一個書庫 { lib, owner }
 const lowerEmail = e => String(e || '').trim().toLowerCase();
+
+/* ---------- 這台裝置記得的書庫（可以切換） ---------- */
+// [{ key, cfg, lib, libId, owner, name, at }]；key = 專案/書庫 uid（自己當管理者的書庫用 *）
+const LIBS_KEY = 'tsundoku-libs', LIBCUR_KEY = 'tsundoku-lib-cur';
+const libKeyOf = (cfg, lib) => `${(cfg && cfg.projectId) || '?'}/${lib || '*'}`;
+const libsList = () => (LS.get(LIBS_KEY) || []).filter(e => e && e.key && e.cfg && e.cfg.projectId);
+const libsSave = list => LS.set(LIBS_KEY, list);
+const libLabel = e => !e ? '' : e.name || (e.lib ? `${e.owner || '家人'}的書庫` : '我的書庫');
+// 現在連著哪個書庫（示範模式是 demo）：手機上暫存的草稿、掃描位置靠它分開
+const curLK = () => LS.get('tsundoku-mode') === 'demo' ? 'demo' : (LS.get(LIBCUR_KEY) || '');
+const curLibEntry = () => libsList().find(e => e.key === LS.get(LIBCUR_KEY)) || null;
+// 同一個書庫：同專案，而且書庫 uid 一樣（自己的書庫登入後才知道 uid，記在 libId）
+const libFind = (cfg, lib) => libsList().find(e => e.cfg.projectId === cfg.projectId && (lib ? (e.lib || e.libId) === lib : !e.lib));
+// 有書庫 uid 就記下來：管理者自己用也沒問題，同一台裝置換別的帳號登入時才不會連錯書庫
+function libRemember(cfg, lib, owner, name) {   // 加進清單（已經有就更新）
+  const list = libsList(), old = libFind(cfg, lib), key = old ? old.key : libKeyOf(cfg, lib);
+  const e = { at: nowISO(), ...(old || {}), key, cfg, lib: (old && old.lib) || lib || '', owner: owner || (old && old.owner) || '', name: (old && old.name) || name || '' };
+  const i = list.findIndex(x => x.key === key); if (i >= 0) list[i] = e; else list.push(e);
+  libsSave(list);
+  return e;
+}
+function libActivate(e) {   // 下次載入就連這個書庫
+  LS.set('tsundoku-firebase-config', e.cfg); LS.set('tsundoku-mode', 'firebase');
+  if (e.lib) LS.set(LIB_KEY, { lib: e.lib, owner: e.owner || '' }); else LS.del(LIB_KEY);
+  LS.set(LIBCUR_KEY, e.key);
+  libsSave(libsList().map(x => x.key === e.key ? { ...x, at: nowISO() } : x));
+}
+// 舊版只記一組：打開新版時放進清單
+function libsSync() {
+  if (LS.get('tsundoku-mode') !== 'firebase') return;
+  const cfg = LS.get('tsundoku-firebase-config'); if (!cfg || !cfg.projectId) return;
+  const inv = LS.get(LIB_KEY), e = libRemember(cfg, inv && inv.lib, inv && inv.owner, '');
+  if (LS.get(LIBCUR_KEY) !== e.key) LS.set(LIBCUR_KEY, e.key);
+}
+// 登入後：記下書庫的名字和 uid
+function libNote() {
+  const b = B(), e = curLibEntry(); if (!b || b.kind !== 'firebase' || !e || !b.lib) return;
+  const name = (b.meta && b.meta.libName) || '';
+  if ((name && e.name !== name) || e.libId !== b.lib) libsSave(libsList().map(x => x.key === e.key ? { ...x, name: name || x.name, libId: b.lib } : x));
+}
+function curLibName() {
+  const b = B(); if (b && b.kind === 'demo') return '示範書庫';
+  return (b && b.meta && b.meta.libName) || libLabel(curLibEntry()) || '我的書庫';
+}
+async function libsDialog() {
+  for (;;) {
+    const list = libsList().sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))), cur = LS.get('tsundoku-mode') === 'firebase' ? LS.get(LIBCUR_KEY) : '';
+    const r = await dialog({
+      title: '書庫', sheet: true, focus: false,
+      body: `<p class="hint" style="margin-top:0">這台裝置記得的書庫。每個書庫的書、閱讀紀錄、家人名單都是分開的；換過去會重新載入一次。</p>
+        <div class="list libs">${list.map(e => `<div class="row${e.key === cur ? ' on' : ''}"><button type="button" class="tx" data-go="${esc(e.key)}"><b>${esc(libLabel(e))}</b><span class="mono">${esc(e.cfg.projectId)}</span></button>${e.key === cur ? '<span class="status">使用中</span>' : `<button type="button" class="btn small soft" data-go="${esc(e.key)}">換過去</button><button type="button" class="link" data-forget="${esc(e.key)}">移除</button>`}</div>`).join('') || '<p class="hint" style="padding:14px;margin:0">還沒有記住任何書庫。</p>'}</div>`,
+      actions: [{ label: '關閉', kind: 'ghost', value: null }, { label: '新增書庫', kind: 'primary', value: { add: 1 } }],
+      onOpen: (el, close) => el.querySelector('.libs').addEventListener('click', ev => { const g = ev.target.closest('[data-go]'), f = ev.target.closest('[data-forget]'); if (f) close({ forget: f.dataset.forget }); else if (g) close({ go: g.dataset.go }); })
+    });
+    if (!r) return;
+    if (r.add) { if (await libAddFlow()) return; continue; }
+    if (r.forget) {
+      const e = list.find(x => x.key === r.forget);
+      if (await confirmBox(`從這台裝置移除「${libLabel(e)}」？`, '只是這台裝置不再記得它，書和你在那邊的資料都還在。之後用邀請連結或 Firebase 設定可以再加回來。', '移除', true)) { libsSave(libsList().filter(x => x.key !== r.forget)); toast('已移除'); }
+      continue;
+    }
+    if (r.go) { if (r.go !== cur) await libSwitch(list.find(x => x.key === r.go)); return; }
+  }
+}
+async function libSwitch(e) {
+  if (!e) return;
+  const b = B();
+  if (b && b.kind === 'firebase' && b.user && !(await b.flushWrites(3000))) {
+    if (!(await confirmBox('還有修改沒上傳', '這台裝置有修改還沒傳到資料庫（可能離線中）。換書庫不會弄丟它們，下次打開這個書庫時會繼續上傳。', '換過去'))) return;
+  }
+  saveDraftForLater();
+  libActivate(e);
+  app.screen = 'loading'; app.loadingMsg = `正在換到「${libLabel(e)}」…`; render();
+  location.reload();
+}
+async function libAddFlow() {
+  const r = await dialog({
+    title: '新增書庫', vertical: true, body: '<p class="hint" style="margin-top:0">加進來之後，原本的書庫還在清單裡，隨時可以換回來。</p>',
+    actions: [{ label: '用邀請連結加入別人的書庫', kind: 'primary', value: 'invite' }, { label: '連接自己的 Firebase（自己當管理者）', kind: 'soft', value: 'fb' }, { label: '怎麼建立自己的書庫？', kind: 'soft', value: 'guide' }, { label: '取消', kind: 'ghost', value: null }]
+  });
+  if (r === 'invite') {
+    const s = await promptBox('貼上邀請連結', '管理者傳給你的連結', '', 'https://…?invite=…', 4000);
+    if (!s) return false;
+    const m = String(s).match(/[?&]invite=([A-Za-z0-9_-]+)/), inv = parseInvite(m ? m[1] : s.trim());
+    if (!inv) { toast('邀請連結看不懂，可能複製得不完整', 'err'); return false; }
+    const ex = libFind(inv.cfg, inv.lib);
+    if (ex) { if (ex.key === curLK()) { toast('你已經在這個書庫了'); return false; } await libSwitch(libRemember(inv.cfg, inv.lib, inv.owner, inv.name)); return true; }
+    app.invite = inv; app.screen = 'invite'; render(); return true;
+  }
+  if (r === 'fb') { app.addingLib = true; app.screen = 'setup'; render(); return true; }
+  if (r === 'guide') { await libGuide(); return false; }
+  return false;
+}
+// 建立自己的書庫：Firebase 主控台的步驟（連結用 _，主控台會請你選專案）
+function libGuide() {
+  const fc = p => `https://console.firebase.google.com/project/_/${p}`, host = location.hostname || 'chen141126.github.io';
+  const site = location.origin + location.pathname.replace(/[^/]*$/, '');
+  const a = (u, t) => `<a href="${esc(u)}" target="_blank" rel="noopener">${t}</a>`;
+  return dialog({
+    title: '建立自己的書庫', sheet: true, focus: false,
+    body: `<p class="hint" style="margin-top:0">書庫放在你自己的 Firebase（Google 的免費資料庫），書和照片都是你的。大約 10 分鐘，用電腦做比較方便。免費方案（Spark）就夠用，不用綁信用卡。</p>
+      <ol class="gb-steps guide">
+        <li><b>建立專案</b>：打開 ${a('https://console.firebase.google.com/', 'Firebase 主控台')}，用之後要當管理者的 Google 帳號登入，按「建立專案」，取個名字。Google Analytics 可以關掉。</li>
+        <li><b>開啟 Google 登入</b>：到 ${a(fc('authentication/providers'), 'Authentication › 登入方式')}（左邊選單在 Security 底下），按「開始使用」，選 Google → 啟用 → 選你的信箱 → 儲存。</li>
+        <li><b>允許吋讀的網址</b>：同一頁的 ${a(fc('authentication/settings'), 'Authentication › 設定 › 授權網域')}，按「新增網域」，填 <span class="code">${esc(host)}</span>。</li>
+        <li><b>建立資料庫</b>：到 ${a(fc('firestore'), 'Firestore')}（左邊選單在 Databases &amp; Storage 底下），按「建立資料庫」→ 選 Standard 版本 → 資料庫 ID 保持 (default) 不要改 → 位置選 <span class="code">asia-east1（台灣）</span>，之後不能改 → 以「正式版模式」開始 → 建立。</li>
+        <li><b>拿到設定</b>：到 ${a(fc('settings/general'), '專案設定 › 一般')}，最下面「你的應用程式」按網頁圖示 <span class="code">&lt;/&gt;</span>，取個名字（不用勾 Hosting）→ 註冊，複製 <span class="code">firebaseConfig</span> 那一整段。</li>
+        <li><b>連上吋讀</b>：打開 <span class="code">${esc(site)}</span>，第一次用會直接看到貼設定的畫面；已經在用吋讀的人到「設定 › 切換或新增書庫 › 新增書庫 › 連接自己的 Firebase」。貼上，按「連接並用 Google 登入」，用第 1 步的帳號登入。</li>
+        <li><b>發布規則</b>：第一次登入會說「沒有權限」，按畫面上的「複製資料庫規則」，照著貼到 Firestore › 規則 → 發布，回吋讀按「重新整理」就好了。</li>
+        <li><b>邀請家人</b>：設定 › 家人與權限，加 Gmail、傳邀請連結。也可以在「書庫名字」幫書庫取名。</li>
+      </ol>
+      <p class="hint">主控台的按鈕位置偶爾會改；找不到的話，用上面的連結直接打開那一頁。</p>`,
+    actions: [{ label: '關閉', kind: 'primary', value: null }]
+  });
+}
+
+/* ---------- 選幾本書匯出、匯入到別的書庫 ---------- */
+// 帶走書目和封面；位置、借閱、所有者紀錄、小圈圈這些只屬於原本書庫的不帶
+const EXPORT_DROP = ['location', 'locationNote', 'loan', 'loanHistory', 'circle', 'private', 'ownerReq', 'ownerLog', 'addedBy', 'photoBin', 'gone', 'ghost', 'snap', 'goneAt', 'deletedAt', 'deletedBy', 'updatedBy'];
+async function batchExport(list) {
+  const hasP = list.some(hasPersonal);
+  const r = await dialog({
+    title: `匯出 ${list.length} 本`,
+    body: `<p>存成一個檔案，到別的書庫「設定 › 備份與還原 › 匯入書」選它，就能加進去。</p><p class="hint">會帶走書目和封面；位置、借閱、所有者紀錄不會帶走。</p>${hasP ? '<label class="checkrow"><input type="checkbox" id="ex-mine" checked><span>一起帶走我的閱讀紀錄（狀態、評分、心得、最愛）</span></label>' : ''}`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '匯出', kind: 'primary', get: el => ({ mine: !!(el.querySelector('#ex-mine') || {}).checked }) }]
+  });
+  if (!r) return;
+  const cats = B().cache.categories || {}, need = new Set();
+  const books = list.map(b => {
+    const o = clone(b); EXPORT_DROP.forEach(k => delete o[k]);
+    if (!r.mine) PERSONAL.forEach(k => delete o[k]);
+    (o.categories || []).forEach(id => { for (let c = cats[id]; c && !need.has(c.id); c = cats[c.parentId]) need.add(c.id); });
+    return o;
+  });
+  const out = { app: 'tsundoku', kind: 'books', appVersion: VERSION, schemaVersion: SCHEMA_VERSION, exportedAt: nowISO(), from: curLibName(), books, categories: [...need].map(id => clone(cats[id])) };
+  offerFile(`tsundoku-${books.length}本-${stamp()}.json`, JSON.stringify(out, null, 1), 'application/json', false);
+}
+async function importBooksFile(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch (e) { toast('這不是有效的檔案（JSON 格式錯誤）', 'err'); return; }
+  if (!data || data.app !== 'tsundoku' || !Array.isArray(data.books)) { toast('這不是吋讀匯出的檔案', 'err'); return; }
+  if ((data.schemaVersion || 1) > SCHEMA_VERSION) { toast('這個檔案來自較新的版本，請先更新網站', 'err'); return; }
+  const bk = B(), src = data.books.filter(b => b && !b.deletedAt && !b.ghost && (b.title || b.isbn));
+  if (!src.length) { toast('檔案裡沒有書', 'err'); return; }
+  const have = new Set(Object.values(bk.cache.books).filter(b => !b.ghost && b.isbn).map(b => b.isbn));
+  const dup = src.filter(b => b.isbn && have.has(b.isbn)).length, hasP = src.some(hasPersonal);
+  const owners = bk.meta.owners || [], mine = bk.myOwnerNames();
+  const places = [...(canEdit() ? [['shared', '家裡的書', '家人都看得到；還沒放書櫃']] : []), ...(mine.length ? [['me', '只有我看得到', `還沒放書櫃；所有者是${mine.join('、')}`]] : []), ['wish', '我的願望清單', '還沒買的書']];
+  const defOwner = mine[0] || owners[0] || '';
+  const r = await dialog({
+    title: `匯入 ${src.length} 本`, sheet: true, focus: false,
+    body: `${data.from ? `<p class="hint" style="margin-top:0">來自「${esc(data.from)}」${data.exportedAt ? `・${esc(fmtDate(data.exportedAt))}` : ''}</p>` : ''}
+      <p class="small muted" style="margin:0 0 6px">放到哪裡</p>
+      <div class="list pickrows">${places.map(([v, l, s], i) => `<label class="row"><input type="radio" name="ip" value="${v}"${i === 0 ? ' checked' : ''}><span class="tx"><b>${l}</b><span>${esc(s)}</span></span></label>`).join('')}</div>
+      ${canEdit() && owners.length ? `<label class="field" id="ip-owner-f">家裡的書的所有者<select id="ip-owner">${owners.map(o => `<option value="${esc(o)}"${o === defOwner ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>
+      <label class="checkrow"><input type="checkbox" id="ip-keep" checked><span>檔案裡的所有者這邊也有的話，照原本的</span></label>` : ''}
+      ${dup ? `<label class="checkrow"><input type="checkbox" id="ip-dup" checked><span>略過 ISBN 已經有的 ${dup} 本</span></label>` : ''}
+      ${hasP ? '<label class="checkrow"><input type="checkbox" id="ip-mine" checked><span>一起匯入閱讀紀錄（狀態、評分、心得、最愛）</span></label>' : ''}`,
+    actions: [{ label: '取消', kind: 'ghost', value: null }, { label: '匯入', kind: 'primary', get: el => ({ place: el.querySelector('input[name="ip"]:checked').value, owner: (el.querySelector('#ip-owner') || {}).value || defOwner, keep: !!(el.querySelector('#ip-keep') || {}).checked, skipDup: !!(el.querySelector('#ip-dup') || {}).checked, mine: !!(el.querySelector('#ip-mine') || {}).checked }) }]
+  });
+  if (!r) return;
+  // 類型照名字對到這邊的；沒有的話，能改家裡資料的人會新增，其他人就略過
+  const srcCats = {}; (data.categories || []).forEach(c => { if (c && c.id) srcCats[c.id] = c; });
+  const catMap = {};
+  const mapCat = id => {
+    if (id in catMap) return catMap[id];
+    const c = srcCats[id]; catMap[id] = null; if (!c || !c.name) return null;
+    const pid = c.parentId ? mapCat(c.parentId) : null; if (c.parentId && !pid) return null;
+    const found = Object.values(bk.cache.categories || {}).find(x => x.name === c.name && (x.parentId || null) === (pid || null));
+    return (catMap[id] = found ? found.id : canEdit() ? createCategory(c.name, pid).id : null);
+  };
+  const now = nowISO(), ids = [];
+  const res = await batchRun(src, b => {
+    if (r.skipDup && b.isbn && have.has(b.isbn)) return null;
+    const o = clone(b); EXPORT_DROP.forEach(k => delete o[k]); delete o.id;
+    if (!r.mine) PERSONAL.forEach(k => delete o[k]);
+    const owner = r.place === 'me' ? (mine.includes(b.owner) ? b.owner : mine[0])
+      : r.place === 'wish' ? (owners.includes(b.owner) ? b.owner : defOwner)
+      : (r.keep && owners.includes(b.owner) ? b.owner : r.owner);
+    const nb = newBook({ ...o, id: newId(), owner, ownership: r.place === 'wish' ? 'wishlist' : 'owned', private: r.place === 'me', circle: null, location: null, categories: (b.categories || []).map(mapCat).filter(Boolean), addedAt: now, updatedAt: now, addedBy: bk.me.uid, schemaVersion: SCHEMA_VERSION });
+    bk.put('books', nb); ids.push(nb.id);
+  });
+  const skipped = src.length - res.done;
+  if (!ids.length) { toast(`沒有匯入${skipped ? `（${skipped} 本已經有了）` : ''}`); return; }
+  switchTab('books');
+  app.bookFilter = r.place === 'wish' ? 'wish' : 'all'; app.bookQuery = ''; app.bookCat = ''; app.bookAdv = {}; resetBookPage();
+  app.sel = { ids: new Set(ids) }; render();
+  toast(`已匯入 ${ids.length} 本${skipped ? `，略過 ${skipped} 本` : ''}。已經幫你選好，可以按「批次修改」放到書櫃`);
+}
+
 const PERSON_KINDS = ['reading', 'wishlist', 'private', 'privateBin', 'privatePhotos'];
 const sameSet = (a, b) => { const x = [...new Set(a)].sort(), y = [...new Set(b)].sort(); return x.length === y.length && x.every((v, i) => v === y[i]); };
 
@@ -2672,7 +2870,7 @@ class LibraryBase {
     return { shared, people, members: Array.isArray(data.members) ? data.members : [] };
   }
   inviteLink() {
-    const c = this.cfg || {}, payload = { a: c.apiKey, d: c.authDomain, p: c.projectId, i: c.appId, l: this.lib || this.me.uid, n: this.me.name || this.me.email };
+    const c = this.cfg || {}, payload = { a: c.apiKey, d: c.authDomain, p: c.projectId, i: c.appId, l: this.lib || this.me.uid, n: this.me.name || this.me.email, m: (this.meta && this.meta.libName) || '' };
     const bytes = new TextEncoder().encode(JSON.stringify(payload));
     let bin = ''; bytes.forEach(x => { bin += String.fromCharCode(x); });
     return location.origin + location.pathname.replace(/[^/]*$/, '') + '?invite=' + btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -2683,7 +2881,7 @@ function parseInvite(s) {
     const bin = atob(String(s).replace(/-/g, '+').replace(/_/g, '/'));
     const o = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, ch => ch.charCodeAt(0))));
     if (!o.a || !o.p || !o.i || !o.l) return null;
-    return { cfg: { apiKey: o.a, authDomain: o.d || o.p + '.firebaseapp.com', projectId: o.p, appId: o.i }, lib: o.l, owner: o.n || '' };
+    return { cfg: { apiKey: o.a, authDomain: o.d || o.p + '.firebaseapp.com', projectId: o.p, appId: o.i }, lib: o.l, owner: o.n || '', name: o.m || '' };
   } catch (e) { return null; }
 }
 
@@ -3755,7 +3953,8 @@ const nfmt = n => Number(n || 0).toLocaleString('zh-TW');
 const V = {
   rooms() {
     const st = bookStats(), rooms = sortedRooms(), nCabs = Object.keys(B().cache.cabinets).length;
-    let body = head({ brand: true, title: '書架', sub: `${rooms.length} 個房間 · ${nCabs} 座書櫃 · ${nfmt(st.owned)} 本書` });
+    const showLib = B().kind === 'firebase' && (libsList().length > 1 || B().meta.libName);
+    let body = head({ brand: true, title: '書架', sub: `${showLib ? `<button type="button" class="libname" data-action="libs">${ICON.books}${esc(curLibName())}${ICON.chev}</button>` : ''}${rooms.length} 個房間 · ${nCabs} 座書櫃 · ${nfmt(st.owned)} 本書` });
     body += bannersHTML();
     body += rooms.length ? `<div class="stack">${rooms.map(r => {
       const cabs = roomCabs(r.id);
@@ -3848,11 +4047,12 @@ const V = {
       ? `<div class="row"><span class="ic">${ICON.device}</span><span class="tx"><b>${app.preview ? '預覽中' : '示範模式'}</b><span>資料只存在這台裝置的瀏覽器裡</span></span><span class="status demo">範例資料</span></div>
          <div class="row col"><span class="tx"><b>試用身分</b><span>看看家人登入後的畫面；每個身分有自己的閱讀紀錄和願望清單</span></span>${seg('demo-role', [['admin', '管理者'], ['editor', '可修改'], ['viewer', '只能檢視']], role)}</div>
          <button type="button" class="row" data-action="to-firebase"><span class="ic">${ICON.cloud}</span><span class="tx"><b>改用 Firebase</b><span>正式使用，手機和電腦同步</span></span>${ICON.chev}</button>
-         ${isAdmin() ? `<button type="button" class="row" data-action="reset-demo"><span class="tx"><b>重設示範資料</b></span>${ICON.chev}</button>` : ''}`
-      : `<div class="row"><span class="ic">${ICON.cloud}</span><span class="tx"><b>${lib && !isAdmin() ? `${esc(lib.owner || '家人')}的書庫` : 'Firebase 專案'}</b><span class="mono">${esc(b.cfg.projectId)}</span></span><span class="status">${navigator.onLine === false ? '離線中' : '已連線'}</span></div>
+         ${isAdmin() ? `<button type="button" class="row" data-action="reset-demo"><span class="tx"><b>重設示範資料</b></span>${ICON.chev}</button>` : ''}
+         ${libsList().length ? libsRowsHTML() : ''}`
+      : `<div class="row"><span class="ic">${ICON.books}</span><span class="tx"><b>${esc(curLibName())}</b><span class="mono">Firebase ${esc(b.cfg.projectId)}</span></span><span class="status">${navigator.onLine === false ? '離線中' : '已連線'}</span></div>
          <div class="row"><span class="ic">${ICON.user}</span><span class="tx"><b>${esc(b.me.name || '登入帳號')}</b><span>${esc(b.user && b.user.email)}</span></span>${roleChip}<button type="button" class="btn small soft" data-action="sign-out">登出</button></div>
          <button type="button" class="row" data-action="sync-status"><span class="ic">${ICON.cloud}</span><span class="tx"><b>同步狀態</b><span id="sync-sum">${esc(syncSummaryText())}</span></span>${ICON.chev}</button>
-         <button type="button" class="row" data-action="change-config"><span class="tx"><b>更換 Firebase 設定</b></span>${ICON.chev}</button>`;
+         ${libsRowsHTML()}`;
     const minorNote = isMinorMe() ? `<p class="hint" style="margin:8px 6px 0"><span class="sprout">${ICON.sprout}</span>你是初心者：限制級的書不會出現。</p>` : '';
     const roleNote = minorNote + (role === 'viewer' ? '<p class="hint" style="margin:8px 6px 0">你是「只能檢視」：可以看所有的書，記自己的閱讀狀態、評分、心得和願望清單；不能新增、修改或刪除家裡的書。</p>'
       : role === 'editor' ? '<p class="hint" style="margin:8px 6px 0">你是「可修改」：可以新增、修改書和登記借閱。刪掉的書會進回收桶，可以還原；永久刪除只有管理者能做。</p>' : '');
@@ -3887,12 +4087,19 @@ const V = {
         <div class="backup-status"><span style="flex:1"><span class="small muted">上次備份</span><b>${m.lastBackupAt ? (days <= 0 ? '今天' : `${days} 天前`) : '還沒有備份'}</b></span><span class="small muted" style="text-align:right">${isAdmin() ? '書、照片、設定，<br>還有每個人的閱讀紀錄' : '家裡的書，<br>和你自己的閱讀紀錄'}</span></div>
         <button type="button" class="btn primary wide" data-action="export-json">${ICON.download}匯出完整備份</button>
         <div class="grid2" style="margin-top:8px"><button type="button" class="btn" data-action="export-csv">匯出書目 CSV</button>${isAdmin() ? '<button type="button" class="btn" data-action="import">從備份還原</button>' : ''}</div>
-        <input type="file" id="import-file" accept=".json,application/json" hidden></div></section>
+        <button type="button" class="btn wide" style="margin-top:8px" data-action="import-books">${ICON.download}匯入書（別的書庫匯出的檔案）</button>
+        <p class="hint" style="margin:8px 2px 0">要把幾本書給別的書庫：書籍頁長按選書 › 批次修改 › 匯出這幾本。</p>
+        <input type="file" id="import-file" accept=".json,application/json" hidden><input type="file" id="import-books-file" accept=".json,application/json" hidden></div></section>
       <section class="group"><h2>關於</h2><div class="card about"><b>吋讀 Tsundoku</b><span class="small muted">版本 ${VERSION} · 第六階段 · 資料格式 v${SCHEMA_VERSION}</span></div></section>`;
     return { body };
   }
 };
 function gone() { return { body: head({ back: true, title: '找不到' }) + emptyHTML('這個項目已經不存在', '可能在其他裝置上被刪除了。') }; }
+function libsRowsHTML() {
+  const n = libsList().length, fb = B().kind === 'firebase';
+  return `<button type="button" class="row" data-action="libs"><span class="tx"><b>切換或新增書庫</b><span>${n > 1 ? `這台裝置記得 ${n} 個書庫` : '加入朋友家的書庫，或建立自己的'}</span></span>${ICON.chev}</button>`
+    + (fb && isAdmin() ? `<button type="button" class="row" data-action="lib-name"><span class="tx"><b>書庫名字</b><span>切換書庫、邀請家人時會看到</span></span><span class="status">${esc(B().meta.libName || '未設定')}</span>${ICON.chev}</button>` : '');
+}
 
 /* ---------- 全螢幕畫面 ---------- */
 const HERO = (tag) => `<div class="hero"><img src="logo-mark.png" alt=""><h1>吋讀</h1><p>${tag}</p></div>`;
@@ -3903,24 +4110,25 @@ const SCREENS = {
       <p class="hint">到 Firebase 主控台 › 專案設定 › 你的應用程式，複製整段 firebaseConfig 貼在下面。設定只會存在這台裝置。</p>
       <label class="field"><span class="sr">Firebase 設定</span><textarea id="fb-config" rows="5" spellcheck="false" placeholder="const firebaseConfig = {&#10;  apiKey: &quot;…&quot;,&#10;  projectId: &quot;tsundoku-…&quot;,&#10;  appId: &quot;…&quot;&#10;};"></textarea></label>
       <button type="button" class="btn primary wide" data-action="fb-connect">連接並用 Google 登入${ICON.arrow}</button>
+      <button type="button" class="link" style="margin-top:10px" data-action="lib-guide">還沒有 Firebase？看建立步驟</button>
       ${app.inFrame ? '<p class="hint">在 Claude 的預覽頁裡無法連線 Firebase，請部署到 GitHub Pages 後再使用。</p>' : ''}
     </section>
-    <section class="dashed"><span class="tx"><b>先看看示範</b><span class="small muted">用範例書櫃試玩，資料只存在這台裝置。</span></span><button type="button" class="btn soft" data-action="use-demo">試用</button></section>
+    ${app.addingLib ? `<button type="button" class="btn ghost" data-action="lib-back">回到「${esc(curLibName())}」</button>` : `<section class="dashed"><span class="tx"><b>先看看示範</b><span class="small muted">用範例書櫃試玩，資料只存在這台裝置。</span></span><button type="button" class="btn soft" data-action="use-demo">試用</button></section>`}
     <p class="footnote">買了不讀的書，也值得一個好位置。</p>
   </div></div>`,
-  login: () => { const lib = LS.get(LIB_KEY); return `<div class="center-screen"><div class="setup">
-    ${HERO(lib ? `${esc(lib.owner || '家人')}的書庫` : `已連接 Firebase 專案：${esc(B().cfg.projectId)}`)}
+  login: () => { const lib = LS.get(LIB_KEY), ent = curLibEntry(); return `<div class="center-screen"><div class="setup">
+    ${HERO(ent && (lib || ent.name) ? esc(libLabel(ent)) : `已連接 Firebase 專案：${esc(B().cfg.projectId)}`)}
     <section class="card form"><div class="card-head"><span class="stepnum">2</span><h2>登入</h2></div><p class="hint">${lib ? '用你自己的 Google 帳號登入。管理者要先把你的 Gmail 加進名單，登入後才看得到書。' : '管理者請用 firestore.rules 裡設定的那個 Google 帳號登入；家人請用管理者給的邀請連結打開。'}</p>
       ${app.loginError ? `<div class="banner err"><p>${esc(app.loginError)}</p></div>` : ''}
       <button type="button" class="btn primary wide" data-action="sign-in">${ICON.user}用 Google 帳號登入</button></section>
-    <button type="button" class="btn ghost" data-action="change-config">更換 Firebase 設定</button>
+    <button type="button" class="btn ghost" data-action="change-config">${libsList().some(e => e.key !== curLK()) ? '換到別的書庫' : '更換 Firebase 設定'}</button>
   </div></div>`; },
   invite: () => { const inv = app.invite || {}, curLib = LS.get(LIB_KEY), curCfg = LS.get('tsundoku-firebase-config'), other = LS.get('tsundoku-mode') && (!curCfg || curCfg.projectId !== inv.cfg.projectId || (curLib && curLib.lib !== inv.lib)); return `<div class="center-screen"><div class="setup">
     ${HERO('家人共用的書庫')}
     <section class="card form"><div class="card-head"><span class="stepnum">${ICON.user}</span><h2>${esc(inv.owner || '家人')}邀請你一起用吋讀</h2></div>
       <p class="hint">用你自己的 Google 帳號登入就好，不用知道別人的密碼。管理者把你的 Gmail 加進名單後，就能看到家裡的書；閱讀狀態、評分、心得和願望清單都是你自己的。</p>
       ${/\bLine\/|FBAN|FBAV|Instagram/i.test(navigator.userAgent) ? '<div class="banner warn"><p>你是在 LINE（或其他 App）裡打開的，這裡沒辦法用 Google 登入。請點右上角的選單，選「用預設瀏覽器開啟」，再接受邀請。</p></div>' : ''}
-      ${other ? '<div class="banner warn"><p>這台裝置現在連著別的書庫或示範資料，接受邀請會換過去（原本的資料不會被刪掉）。</p></div>' : ''}
+      ${other ? '<div class="banner warn"><p>這台裝置現在連著別的書庫或示範資料。接受後會換到這個書庫；原本的會留在「設定 › 切換或新增書庫」，隨時可以換回來。</p></div>' : ''}
       <button type="button" class="btn primary wide" data-action="accept-invite">${ICON.user}接受邀請，用 Google 帳號登入</button></section>
     <button type="button" class="btn ghost" data-action="decline-invite">先不要</button>
   </div></div>`; },
@@ -3928,10 +4136,10 @@ const SCREENS = {
     const [t, msg] = k === 'denied' ? ['這個帳號沒有權限', `<b>${esc(email)}</b> 不是這個書庫的管理者。如果你是家人，請用管理者傳給你的邀請連結打開吋讀。`]
       : k === 'removed' ? ['你已經不在名單上', `${esc((lib && lib.owner) || '管理者')}把 <b>${esc(email)}</b> 移出了家人名單。需要的話請他再加你一次。`]
       : ['還沒被加進名單', `請${esc((lib && lib.owner) || '管理者')}到「設定 › 家人與權限」加入 <b>${esc(email)}</b>，加好之後按「重新整理」。`];
-    return `<div class="center-screen"><div class="setup">${HERO(lib ? `${esc(lib.owner || '家人')}的書庫` : '吋讀')}
-    <section class="card form"><div class="card-head"><span class="stepnum">${ICON.user}</span><h2>${t}</h2></div><p class="hint">${msg}</p>
+    return `<div class="center-screen"><div class="setup">${HERO(lib ? esc(libLabel(curLibEntry()) || `${lib.owner || '家人'}的書庫`) : '吋讀')}
+    <section class="card form"><div class="card-head"><span class="stepnum">${ICON.user}</span><h2>${t}</h2></div><p class="hint">${msg}</p>${k === 'denied' ? '<p class="hint">如果這是你剛建立的 Firebase，要先發布資料庫規則（已經填好你的 Gmail），發布後按「重新整理」。</p><button type="button" class="btn soft wide" data-action="rules-copy" style="margin-bottom:10px">複製資料庫規則</button>' : ''}
       <div class="grid2"><button type="button" class="btn primary" data-action="reload">重新整理</button><button type="button" class="btn" data-action="switch-account">換一個帳號</button></div></section>
-    <button type="button" class="btn ghost" data-action="change-config">更換 Firebase 設定</button>
+    <button type="button" class="btn ghost" data-action="change-config">${libsList().some(e => e.key !== curLK()) ? '換到別的書庫' : '更換 Firebase 設定'}</button>
   </div></div>`; },
   loading: () => `<div class="center-screen"><div class="setup" style="justify-content:center">${HERO(esc(app.loadingMsg || '載入中…'))}<div class="spinner" role="status" aria-label="載入中"></div></div></div>`,
   error: () => `<div class="center-screen"><div class="setup">${HERO('無法啟動')}<section class="card form"><div class="banner err"><p>${esc(app.error)}</p></div><div class="grid2"><button type="button" class="btn primary" data-action="reload">重新整理</button><button type="button" class="btn" data-action="change-config">更換 Firebase 設定</button></div></section></div></div>`
@@ -3942,6 +4150,7 @@ function render() {
   const root = $('#app');
   if (!app.bookDraft && localStorage.getItem(DRAFT_KEY) && app.screen === 'main') LS.del(DRAFT_KEY);
   if (app.screen !== 'main') { root.innerHTML = SCREENS[app.screen](); app.lastKey = ''; return; }
+  libNote();
   const v = cur(), out = V[v.name](v);
   const main = $('#main'), same = app.lastKey === viewKey(v), st = same && main ? main.scrollTop : 0;
   const tab = (id, label, icon, fab) => `<button type="button" class="${fab ? 'fab ' : ''}${app.tab === id ? 'on' : ''}" data-action="tab" data-tab="${id}" ${app.tab === id ? 'aria-current="page"' : ''}><span class="ico">${icon}</span>${label}</button>`;
@@ -4189,12 +4398,13 @@ async function batchActions() {
       { label: allFav ? '取消最愛' : '加到最愛', kind: 'soft', value: allFav ? 'unfav' : 'fav' },
       { label: '誰看得到（公開／只有我／小圈圈）', kind: 'soft', value: 'vis' },
       { label: '送出／捐贈', kind: 'soft', value: 'gone' },
+      { label: '匯出這幾本（給別的書庫匯入）', kind: 'soft', value: 'export' },
       { label: '丟進回收桶', kind: 'danger ghost', value: 'bin' },
       { label: '取消', kind: 'ghost', value: null }
     ]
   });
   if (!r) return;
-  const fns = { loc: batchLocation, owner: batchOwner, lend: batchLend, return: batchReturn, fav: () => batchFav(true), unfav: () => batchFav(false), vis: batchVisibility, gone: batchGone, bin: batchBin };
+  const fns = { loc: batchLocation, owner: batchOwner, lend: batchLend, return: batchReturn, fav: () => batchFav(true), unfav: () => batchFav(false), vis: batchVisibility, gone: batchGone, export: batchExport, bin: batchBin };
   await fns[r](list);
   render();
 }
@@ -4760,7 +4970,7 @@ function sessionLoc() {
   const cab = B().cache.cabinets[s.location.cabinetId];
   return cab && locValid(cab, s.location) ? s.location : null;
 }
-function saveSession() { LS.set('tsundoku-session', app.session); }
+function saveSession() { LS.set('tsundoku-session', { ...app.session, lk: curLK() }); }
 // 連續登記的目的地：書櫃的某一格，或是願望清單、借閱（這兩種不放書櫃）
 const sessionMode = () => { if (!canEdit()) return 'wish'; const m = app.session && app.session.mode; return m === 'wish' || m === 'loan' ? m : 'shelf'; };
 const sessionLoanDir = () => app.session && app.session.loan && app.session.loan.dir === 'out' ? 'out' : 'in';
@@ -7367,7 +7577,7 @@ function saveDraftForLater() {
   if (!d || !cur() || cur().name !== 'bookEdit') return;
   const slim = { ...d, pin: null, photos: d.photos.map(p => p.isNew ? p : { id: p.id, kind: p.kind, isNew: false }) };
   const m = $('#main');
-  const rec = { at: nowISO(), d: slim, orig: app.bookDraftOrig, dirty: draftSig(d) !== app.bookDraftOrig, scroll: m ? m.scrollTop : 0 };
+  const rec = { at: nowISO(), d: slim, orig: app.bookDraftOrig, dirty: draftSig(d) !== app.bookDraftOrig, scroll: m ? m.scrollTop : 0, lk: curLK() };
   try { localStorage.setItem(DRAFT_KEY, JSON.stringify(rec)); }
   catch (e) { try { localStorage.setItem(DRAFT_KEY, JSON.stringify({ ...rec, d: { ...slim, photos: slim.photos.filter(p => !p.isNew) } })); } catch (e2) {} }
 }
@@ -7554,14 +7764,14 @@ async function afterEnterMain() {
 }
 
 /* ---------- 匯出與還原 ---------- */
-function offerFile(name, text, mime) {
+function offerFile(name, text, mime, backup = true) {
   const kb = Math.max(1, Math.round(new Blob([text]).size / 1024));
   dialog({
     title: '匯出檔案',
     body: `<p><span class="code">${esc(name)}</span></p><p class="muted small">大小約 ${kb} KB。下載後建議存一份到雲端硬碟。如果按了下載沒有反應，可以改按「複製內容」，貼到記事本存檔。</p>`,
     actions: [
       { label: '複製內容', kind: 'ghost', get: () => {
-        navigator.clipboard.writeText(text).then(() => { toast('已複製'); if (canEdit()) B().putMeta({ lastBackupAt: nowISO() }); }).catch(() => toast('這個環境不允許複製，請改用下載', 'err'));
+        navigator.clipboard.writeText(text).then(() => { toast('已複製'); if (backup && canEdit()) B().putMeta({ lastBackupAt: nowISO() }); }).catch(() => toast('這個環境不允許複製，請改用下載', 'err'));
         return 'copy';
       } },
       { label: '下載檔案', kind: 'primary', get: () => {
@@ -7569,7 +7779,7 @@ function offerFile(name, text, mime) {
           const url = URL.createObjectURL(new Blob([text], { type: mime }));
           const a = document.createElement('a'); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
           setTimeout(() => URL.revokeObjectURL(url), 5000);
-          if (canEdit()) B().putMeta({ lastBackupAt: nowISO() });
+          if (backup && canEdit()) B().putMeta({ lastBackupAt: nowISO() });
         } catch (e) { toast('下載失敗，請改用複製內容', 'err'); }
         return 'download';
       } }
@@ -7752,12 +7962,12 @@ service cloud.firestore {
           || (canEdit() && (existsAfter(/databases/$(database)/documents/users/$(lib)/people/$(request.auth.uid)/privatePhotos/$(id))
                             || photoMovedToCircle(resource.data.bookId, id)));
       }
-      // 設定：回收桶的天數和開關、所有者綁定的帳號只有管理者能改
+      // 設定：回收桶的天數和開關、所有者綁定的帳號、書庫名字只有管理者能改
       match /meta/{id} {
         allow read: if canRead();
         allow create: if isOwner();
         allow update: if isOwner()
-          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks']));
+          || (canEdit() && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['binDays', 'binOnVerify', 'ownerLinks', 'libName']));
         allow delete: if isOwner();
       }
       // 家人名單：管理者管理；家人只能看自己那一筆，登入時更新自己的 uid 和最後上線時間
@@ -7944,7 +8154,9 @@ function registerSW() {
 }
 async function boot() {
   app.inFrame = (() => { try { return window.self !== window.top; } catch (e) { return true; } })();
-  app.savedDraft = LS.get(DRAFT_KEY);
+  libsSync();
+  const sd = LS.get(DRAFT_KEY); app.savedDraft = sd && (!sd.lk || sd.lk === curLK()) ? sd : null;
+  if (app.session && app.session.lk && app.session.lk !== curLK()) app.session = { location: null, owner: '' };
   registerSW();
   try { history.replaceState({ tsundoku: true }, ''); } catch (e) {}
   const invP = new URLSearchParams(location.search).get('invite');
@@ -7952,7 +8164,11 @@ async function boot() {
     try { history.replaceState({ tsundoku: true }, '', location.pathname); } catch (e) {}
     const inv = parseInvite(invP), curLib = LS.get(LIB_KEY), curCfg = LS.get('tsundoku-firebase-config');
     if (!inv) toast('邀請連結看不懂，可能複製得不完整', 'err');
-    else if (!(LS.get('tsundoku-mode') === 'firebase' && curCfg && curCfg.projectId === inv.cfg.projectId && curLib && curLib.lib === inv.lib)) { app.invite = inv; app.screen = 'invite'; render(); return; }
+    else {
+      const ex = libFind(inv.cfg, inv.lib);   // 加入過的書庫：直接打開，不用再接受一次
+      if (!ex) { app.invite = inv; app.screen = 'invite'; render(); return; }
+      libActivate(libRemember(inv.cfg, inv.lib, inv.owner, inv.name));
+    }
   }
   return bootMode();
 }
@@ -8007,8 +8223,9 @@ document.addEventListener('click', async e => {
     case 'fb-connect': {
       const cfg = parseConfig($('#fb-config').value || '');
       if (!cfg) { toast('看不懂這段設定：請確認裡面有 apiKey、projectId 和 appId', 'err'); return; }
-      LS.set('tsundoku-firebase-config', cfg); LS.set('tsundoku-mode', 'firebase');
-      startFirebase(cfg); break;
+      libActivate(libRemember(cfg, '', '', ''));
+      if (app.B) location.reload(); else startFirebase(cfg);
+      break;
     }
     case 'sign-in': {
       app.loginError = '';
@@ -8042,14 +8259,26 @@ document.addEventListener('click', async e => {
     case 'owner-reject': B().resolveOwnerReq(el.dataset.id, false); toast('已拒絕'); render(); break;
     case 'owner-cancel': B().cancelOwnerReq(el.dataset.id); toast('已取消申請'); render(); break;
     case 'change-config':
-      if (await confirmBox('更換 Firebase 設定？', '這台裝置會忘記目前的 Firebase 設定，資料仍然留在 Firebase 裡。', '更換')) { LS.del('tsundoku-firebase-config'); LS.del('tsundoku-mode'); LS.del(LIB_KEY); location.reload(); }
+      if (libsList().some(e => e.key !== curLK())) { libsDialog(); break; }   // 還有別的書庫：去清單換
+      if (await confirmBox('更換 Firebase 設定？', '這台裝置會忘記目前的 Firebase 設定，資料仍然留在 Firebase 裡。', '更換')) { libsSave(libsList().filter(e => e.key !== curLK())); LS.del(LIBCUR_KEY); LS.del('tsundoku-firebase-config'); LS.del('tsundoku-mode'); LS.del(LIB_KEY); location.reload(); }
       break;
     case 'accept-invite': {
       const inv = app.invite; if (!inv) return;
-      LS.set('tsundoku-firebase-config', inv.cfg); LS.set(LIB_KEY, { lib: inv.lib, owner: inv.owner }); LS.set('tsundoku-mode', 'firebase');
-      app.invite = null; startFirebase(inv.cfg); break;
+      libActivate(libRemember(inv.cfg, inv.lib, inv.owner, inv.name));
+      app.invite = null; if (app.B) location.reload(); else startFirebase(inv.cfg);
+      break;
     }
-    case 'decline-invite': app.invite = null; bootMode(); break;
+    case 'decline-invite': app.invite = null; if (app.B) { app.screen = 'main'; render(); } else bootMode(); break;
+    case 'libs': libsDialog(); break;
+    case 'lib-guide': libGuide(); break;
+    case 'lib-back': app.addingLib = false; if (app.B) { app.screen = 'main'; render(); } else bootMode(); break;
+    case 'lib-name': {
+      if (!isAdmin()) break;
+      const n = await promptBox('書庫名字', '切換書庫、邀請家人時會看到', B().meta.libName || '', '例如：陳家書庫', 20);
+      if (n == null) break;
+      B().putMeta({ libName: n }); libNote(); toast('已改名'); render(); break;
+    }
+    case 'import-books': $('#import-books-file').click(); break;
     case 'to-firebase':
       if (await confirmBox('改用 Firebase？', '示範資料不會自動搬過去。想保留的話，可以先匯出完整備份，連上 Firebase 後再匯入。', '繼續')) { LS.del('tsundoku-mode'); app.screen = 'setup'; render(); }
       break;
@@ -8074,6 +8303,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   if (e.target.tagName === 'SELECT' && e.target.dataset.field) { setDraftField(e.target); return; }
   if (e.target.id === 'import-file' && e.target.files[0]) { importFile(e.target.files[0]); e.target.value = ''; }
+  if (e.target.id === 'import-books-file' && e.target.files[0]) { importBooksFile(e.target.files[0]); e.target.value = ''; }
 });
 
 boot();
